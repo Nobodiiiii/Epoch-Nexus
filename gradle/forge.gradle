@@ -1,0 +1,15 @@
+apply from: '../gradle/nexus.gradle'
+
+minecraft {
+    mappings channel: project.ext.mappingChannel, version: project.ext.mappingVersion
+}
+dependencies {
+    minecraft "net.minecraftforge:forge:${gameVersion}-${forgeVersion}"
+}
+
+tasks.named('jar', Jar).configure {
+    finalizedBy 'reobfJar'
+}
+tasks.named('assemble').configure {
+    dependsOn 'reobfJar'
+}

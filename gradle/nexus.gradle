@@ -1,0 +1,93 @@
+version = file('../VERSION').getText('UTF-8').trim()
+tasks.named('processResources') {
+    inputs.property 'nexusVersion', project.version
+    filesMatching('META-INF/mods.toml') { expand(nexusVersion: project.version) }
+}
+group = 'com.nobodiiiii'
+base { archivesName = "epoch_nexus-${gameVersion}" }
+java.toolchain.languageVersion = JavaLanguageVersion.of(17)
+sourceSets.main.java.srcDirs '../src/shared/java', '../src/modern/java'
+sourceSets.main.resources.srcDir '../src/shared/resources'
+
+sourceSets {
+    protocol { java.setSrcDirs(['../src/protocol/java']) }
+}
+sourceSets.main.compileClasspath += sourceSets.protocol.output
+sourceSets.main.runtimeClasspath += sourceSets.protocol.output
+tasks.named('compileProtocolJava', JavaCompile).configure {
+    classpath = files()
+    options.release.set(8)
+}
+
+if (providers.gradleProperty('nexusRealZoneFixture').isPresent()) {
+    sourceSets.main.java.srcDirs 'src/real-zone-test/java', '../src/real-zone-test/java'
+    tasks.named('jar', Jar).configure { destinationDirectory = layout.buildDirectory.dir('libs/real-zone-test') }
+}
+
+tasks.withType(JavaCompile).configureEach { options.encoding = 'UTF-8' }
+tasks.withType(AbstractArchiveTask).configureEach {
+    preserveFileTimestamps = false
+    reproducibleFileOrder = true
+}
+tasks.named('jar', Jar).configure {
+    from sourceSets.protocol.output
+    from '../LICENSE', '../THIRD_PARTY_NOTICES'
+    from(['../licenses/Apache-2.0.txt', '../licenses/Borderless-MIT.txt']) { into 'META-INF/THIRD-PARTY-LICENSES' }
+    def bridgeDir = providers.gradleProperty('nexusGpuBridgeDir')
+    if (bridgeDir.isPresent()) {
+        def nativePath = 'META-INF/nexus-native/windows-x86_64/'
+        from(file(bridgeDir.get())) {
+            include nativePath + 'nexus_gpu_bridge.dll', nativePath + 'manifest.json'
+        }
+    }
+}
+
+def local = file(providers.gradleProperty('nexusLocalMaven')
+    .orElse(providers.environmentVariable('NEXUS_LOCAL_MAVEN')).orElse('../.minecraft/libraries').get())
+repositories { maven { url = uri(local); metadataSources { artifact() } } }
+if (gameVersion == '1.18.2' && gradle.startParameter.offline && ['api', 'core'].every {
+    new File(local, "org/apache/logging/log4j/log4j-${it}/2.17.0/log4j-${it}-2.17.0.jar").isFile()
+}) {
+    def logging = repositories.maven {
+        url = uri(local)
+        metadataSources { artifact() }
+    }
+    repositories.exclusiveContent {
+        forRepositories(logging)
+        filter {
+            includeVersion('org.apache.logging.log4j', 'log4j-api', '2.17.0')
+            includeVersion('org.apache.logging.log4j', 'log4j-core', '2.17.0')
+        }
+    }
+}
+sourceSets {
+    audit {
+        java.srcDirs 'src/audit/java', '../src/audit/java', '../src/audit/modern/java'
+        compileClasspath += sourceSets.main.output + sourceSets.main.compileClasspath
+        runtimeClasspath += sourceSets.main.output + sourceSets.main.runtimeClasspath
+    }
+}
+def checks = [
+    'ZoneTickGateTest', 'ZoneOpaquePassTest', 'ChestItemsTest', 'ItemIdentityTest',
+    'ItemMetadataTest', 'PotionItemTest', 'NativeProjectileTest', 'UnknownNbtTest', 'BlockBoxProxyBridgeTest', 'BlockBoxCoordinatorTest'
+]
+checks.each { check ->
+    tasks.register(check.uncapitalize(), JavaExec) {
+        dependsOn 'auditClasses'
+        classpath = sourceSets.audit.runtimeClasspath
+        mainClass = "${project.group}.nexus.${check}"
+        javaLauncher = javaToolchains.launcherFor { languageVersion = JavaLanguageVersion.of(17) }
+        workingDir = layout.buildDirectory
+        if (check == 'ZoneTickGateTest') {
+            dependsOn 'createMcpToSrg'
+            args file('src/main/resources/coremods/nexus_zones.js').absolutePath,
+                 layout.buildDirectory.file('createMcpToSrg/output.tsrg').get().asFile.absolutePath
+            def forge = gameVersion + '-' + forgeVersion
+            def srg = new File(gradle.gradleUserHomeDir,
+                'caches/forge_gradle/minecraft_user_repo/net/minecraftforge/forge/' + forge + '/forge-' + forge + '-srg.jar')
+            if (srg.isFile()) systemProperty 'nexus.audit.handoffSrg', srg.absolutePath
+        }
+        systemProperty 'org.lwjgl.system.SharedLibraryExtractPath', layout.buildDirectory.dir('zone-audit-natives').get().asFile.absolutePath
+    }
+}
+tasks.register('nexusAudit') { dependsOn checks.collect { it.uncapitalize() } }

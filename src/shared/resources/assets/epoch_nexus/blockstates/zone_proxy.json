@@ -1,0 +1,5 @@
+{
+  "variants": {
+    "": { "model": "epoch_nexus:block/zone_proxy_dormant" }
+  }
+}

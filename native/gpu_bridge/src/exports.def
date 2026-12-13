@@ -1,0 +1,22 @@
+LIBRARY nexus_gpu_bridge
+EXPORTS
+    JNI_OnLoad
+    ngb_abi_version
+    ngb_clock
+    ngb_probe
+    ngb_open_producer
+    ngb_export_to
+    ngb_open_consumer
+    ngb_try_begin_write
+    ngb_end_write
+    ngb_try_begin_read
+    ngb_end_read
+    ngb_ack_unread
+    ngb_poll_device
+    ngb_collect_gl
+    ngb_stats
+    ngb_retire
+    ngb_close_gl
+    ngb_window_info
+    ngb_window_transfer
+    ngb_window_key

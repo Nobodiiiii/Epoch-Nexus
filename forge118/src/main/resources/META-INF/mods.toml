@@ -1,0 +1,26 @@
+modLoader="javafml"
+loaderVersion="[40,)"
+license="PolyForm Shield 1.0.0"
+clientSideOnly=true
+
+[[mods]]
+modId="epoch_nexus"
+version="${nexusVersion}"
+displayName="Epoch Nexus"
+displayTest="IGNORE_ALL_VERSION"
+authors="Nobodiiiii"
+description="Create Epoch Zones to cross between Forge 1.18.2 and 1.20.1 in a private single-player world. Requires two local clients on Windows x64."
+
+[[dependencies.epoch_nexus]]
+modId="forge"
+mandatory=true
+versionRange="[40.3.12,41)"
+ordering="NONE"
+side="CLIENT"
+
+[[dependencies.epoch_nexus]]
+modId="minecraft"
+mandatory=true
+versionRange="[1.18.2]"
+ordering="NONE"
+side="CLIENT"

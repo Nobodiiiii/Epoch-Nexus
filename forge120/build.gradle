@@ -1,0 +1,10 @@
+plugins {
+    id 'net.minecraftforge.gradle' version '6.0.54'
+}
+
+ext.gameVersion = '1.20.1'
+ext.forgeVersion = '47.4.0'
+ext.javaMajor = 17
+ext.mappingChannel = 'official'
+ext.mappingVersion = '1.20.1'
+apply from: '../gradle/forge.gradle'
