@@ -1,6 +1,7 @@
 package com.nobodiiiii.nexus;
 
 import com.nobodiiiii.nexus.zone.ZoneCameraMath;
+import com.nobodiiiii.nexus.zone.ZoneFrameWire;
 import org.lwjgl.system.MemoryStack;
 
 import java.util.ArrayList;
@@ -11,16 +12,29 @@ import static org.lwjgl.opengl.GL32C.*;
 
 /** Retains the native terrain vertex and fragment shaders and adds the eye-space interval test. */
 final class ZoneTranslucentShader implements AutoCloseable {
-    static final int FAR = 0, NEAR = 1, INSIDE = 2, OUTSIDE = 3;
-    static final int DEPTH_UNIT = 12, PEER_DEPTH_UNIT = 13;
+    static final int MODEL_UNIT = 11, DEPTH_UNIT = 12, PEER_DEPTH_UNIT = 13;
     private static final Pattern MAIN = Pattern.compile("\\bvoid\\s+main\\s*\\(\\s*(?:void\\s*)?\\)");
+    // A batched renderer exposes a resolved color/depth pair instead of individual
+    // fragment invocations. Keep the same ownership, early-depth and layer tests.
+    private static final String BATCH = """
+        #version 150
+        uniform sampler2D epochBatchColor, epochBatchDepth;
+        out vec4 fragColor;
+        """;
     private static final String CLIP = """
 
         uniform sampler2D epochOpaqueDepth;
         uniform sampler2D epochPeerDepth;
         uniform int epochUsePeerDepth;
-        uniform int epochPass;
+        uniform int epochLayer;
+        uniform bool epochSpecial;
+        uniform ivec4 epochCapture;
+        out vec4 epochLayerDepth;
         uniform int epochOpaqueParticle;
+        uniform bool epochOwnedEncoding, epochOwnedDraw, epochNoSplit;
+        uniform sampler2D epochModelDepth;
+        uniform bool epochModels;
+        """ + ZoneModelPass.MATCH + """
         uniform vec2 epochOutputSize;
         uniform vec2 epochNearFar;
         uniform vec3 epochRayOrigin;
@@ -30,10 +44,12 @@ final class ZoneTranslucentShader implements AutoCloseable {
         uniform int epochColumnCount;
         uniform vec2 epochVertical;
         uniform ivec4 epochPeerRect;
-        #ifdef NEXUS_BLOCK_BOX
-        uniform vec3 epochPartLow[64], epochPartHigh[64];
+        #ifdef NEXUS_FRAGMENTS
+        """ + ZoneFragmentAtlas.STORE + """
         #endif
-
+        #ifdef NEXUS_BLOCK_BOX
+        """ + ZonePartBuffer.GLSL + """
+        #endif
         bool epochSlab(float direction, float low, float high, inout float enter, inout float exit) {
             if (abs(direction) < 1.0e-8) return low <= 0.0 && high > 0.0;
             float a = low / direction;
@@ -43,74 +59,169 @@ final class ZoneTranslucentShader implements AutoCloseable {
             return exit > enter;
         }
 
-        void main() {
-            ivec2 pixel = ivec2(gl_FragCoord.xy);
-            float eye = (epochNearFar.x * epochNearFar.y) /
-                (epochNearFar.x + (1.0 - gl_FragCoord.z) * (epochNearFar.y - epochNearFar.x));
-            float depth = abs(texelFetch(epochOpaqueDepth, pixel, 0).r);
-            if (epochUsePeerDepth != 0 && all(greaterThanEqual(pixel, epochPeerRect.xy)) && all(lessThan(pixel, epochPeerRect.zw)))
-                depth = min(depth, texelFetch(epochPeerDepth, pixel, 0).r);
-            if (eye > depth) discard;
+        bool epochHidden(sampler2D depths, ivec2 p, ivec2 high, float z) {
+            // A one-pixel occluder must not erase the other three output samples.
+            // Only reject a whole footprint if every covered depth is in front.
+            if (z <= abs(texelFetch(depths, p, 0).r)) return false;
+            ivec2 q = min(p + 1, high - 1);
+            return z > abs(texelFetch(depths, ivec2(q.x, p.y), 0).r)
+                && z > abs(texelFetch(depths, ivec2(p.x, q.y), 0).r)
+                && z > abs(texelFetch(depths, q, 0).r);
+        }
 
+        void main() {
             vec2 screen = gl_FragCoord.xy / epochOutputSize;
+            vec2 nativeXY = screen * vec2(textureSize(epochOpaqueDepth, 0));
+            ivec2 pixel = clamp(ivec2(floor(nativeXY - 0.5)), epochCapture.xy, epochCapture.zw - 1);
+        #ifdef NEXUS_FRAGMENTS
+            if (epochLayer < 0) {
+                pixel = ivec2(gl_FragCoord.xy);
+            }
+        #endif
+        #ifdef NEXUS_BATCH
+            fragColor = texelFetch(epochBatchColor, pixel, 0);
+            float windowDepth = texelFetch(epochBatchDepth, pixel, 0).r;
+        #else
+            float windowDepth = gl_FragCoord.z;
+        #endif
+            float eye = (epochNearFar.x * epochNearFar.y) /
+                (epochNearFar.x + (1.0 - windowDepth) * (epochNearFar.y - epochNearFar.x));
+        #ifdef NEXUS_FRAGMENTS
+            // Evaluate derivatives before any divergent discard (including
+            // native alpha tests). This only chooses storage, never precision.
+            float listZ = clamp(round(eye / epochNearFar.y * 16777215.0), 1.0, 16777215.0);
+            bool varyingDepth = fwidth(listZ) > 0.0;
+            if (epochLayer < 0 && (any(lessThan(pixel, epochCapture.xy)) || any(greaterThanEqual(pixel, epochCapture.zw)))) discard;
+        #endif
+        #ifdef NEXUS_BATCH
+            if (fragColor.a == 0.0) discard;
+        #endif
+            if (epochLayer < 0) {
+                if (eye > abs(texelFetch(epochOpaqueDepth, pixel, 0).r)) discard;
+            } else if (epochHidden(epochOpaqueDepth, pixel, epochCapture.zw, eye)) discard;
+            if (epochUsePeerDepth != 0) {
+                ivec2 p = pixel;
+                if (all(greaterThanEqual(p, epochPeerRect.xy)) && all(lessThan(p, epochPeerRect.zw))
+                    && epochHidden(epochPeerDepth, p, epochPeerRect.zw, eye)) discard;
+            }
+
             vec3 ray = epochRayOrigin + screen.x * epochRayU + screen.y * epochRayV;
+            float split = 3.402823e38;
+            bool owned = false;
         #ifdef NEXUS_BLOCK_BOX
             float margin = clamp(eye * 0.000002, 0.00005, 0.002);
-            bool strictInside = false, nearSide = true, inPart = false;
-            for (int i = 0; i < epochColumnCount; ++i) {
-                vec3 low = epochPartLow[i], high = epochPartHigh[i];
+        #else
+            float margin = 0.0;
+        #endif
+            // Native fragment lists sort by actual depth. Only pre-blended sheets
+            // still need the front/back split when the draw is already owned.
+            int parts = epochOwnedDraw && (epochLayer < 0 || epochNoSplit) ? 0 : epochColumnCount;
+            for (int i = 0; i < parts; ++i) {
+        #ifdef NEXUS_BLOCK_BOX
+                vec3 low, high;
+                int skip = epochReadPart(i, epochColumnCount, low, high);
+        #else
+                vec3 low = vec3(epochColumns[i].x, epochVertical.x, epochColumns[i].y);
+                vec3 high = vec3(low.x + 16.0, epochVertical.y, low.z + 16.0);
+                int skip = 0;
+        #endif
                 float first = 0.0, last = 3.402823e38;
                 if (!epochSlab(ray.y, low.y, high.y, first, last) || !epochSlab(ray.x, low.x, high.x, first, last)
-                    || !epochSlab(ray.z, low.z, high.z, first, last)) continue;
-                strictInside = strictInside || (eye > first + margin && eye < last - margin);
-                nearSide = nearSide && eye <= first + margin;
-                inPart = inPart || (eye >= first - margin && eye <= last + margin);
-            }
-            if (epochPass == 0 && (nearSide || strictInside)) discard;
-            if (epochPass == 1 && !nearSide) discard;
-            if (epochPass == 2 && !inPart || epochPass == 3 && strictInside) discard;
-        #else
-            float verticalEnter = 0.0, verticalExit = 3.402823e38;
-            bool vertical = epochSlab(ray.y, epochVertical.x, epochVertical.y, verticalEnter, verticalExit);
-            float nearest = 3.402823e38;
-            bool inSpecial = false;
-            if (vertical) for (int i = 0; i < epochColumnCount; ++i) {
-                vec2 corner = epochColumns[i];
-                float enter = verticalEnter, exit = verticalExit;
-                if (epochSlab(ray.x, corner.x, corner.x + 16.0, enter, exit)
-                    && epochSlab(ray.z, corner.y, corner.y + 16.0, enter, exit)) {
-                    nearest = min(nearest, enter);
-                    inSpecial = inSpecial || (eye >= enter && eye <= exit);
+                    || !epochSlab(ray.z, low.z, high.z, first, last)) {
+                    if (skip > 0) i = skip - 1;
+                    continue;
                 }
-            }
-            if (epochPass == 0 && (eye < nearest || inSpecial)) discard;
-            if (epochPass == 1 && eye >= nearest) discard;
-            if (epochPass == 2 && !inSpecial || epochPass == 3 && inSpecial) discard;
+                if (skip > 0) continue;
+        #ifdef NEXUS_BLOCK_BOX
+                if (skip < 0) {
+                    if (!epochOwnedDraw && eye >= first - margin && eye <= last + margin)
+                        owned = owned || epochMasked(skip,low,high,ray*eye,margin,epochSpecial);
+                    if (first >= split || !epochInterval(skip,vec3(0.0),ray,low,high,first,last,epochSpecial)) continue;
+                }
         #endif
+                // Keep the first owned interval separate. Further intervals share the
+                // second layer in native draw order. An entry at the eye is not a gap.
+                if (epochSpecial) split = min(split, last);
+                else if (first > 0.0) split = min(split, first);
+        #ifdef NEXUS_BLOCK_BOX
+                if (skip == 0) owned = owned || (epochSpecial ? eye >= first - margin && eye <= last + margin
+                    : eye > first + margin && eye < last - margin);
+        #else
+                owned = owned || (eye >= first && eye <= last);
+        #endif
+            }
+            bool trusted = epochOwnedDraw;
+            if (epochModels) {
+        #ifdef NEXUS_BATCH
+                ivec2 modelPixel = pixel;
+        #else
+                ivec2 modelPixel = epochLayer < 0 ? pixel / 2 : ivec2(gl_FragCoord.xy);
+        #endif
+                trusted = epochMatchesModel(windowDepth, texelFetch(epochModelDepth, modelPixel, 0).r, epochNearFar);
+            }
+            if ((!trusted && owned != epochSpecial) || (epochLayer >= 0 && (eye > split + margin) != (epochLayer == 1))) discard;
+        #ifndef NEXUS_BATCH
             epochNativeMain();
+        #endif
+        #ifdef NEXUS_FRAGMENTS
+            if (epochLayer < 0) {
+                epochStore(pixel, fragColor, uint(listZ), varyingDepth);
+                discard;
+            }
+        #endif
+            // Independent, unblended representative depth of the last contributing
+            // native fragment. RGB24 is linear eye Z relative to this camera's far plane.
+            float code = max(1.0, round(clamp(eye / epochNearFar.y, 0.0, 1.0) * 16777215.0));
+            // Equal front depths can still have different background contributions
+            // on opposite sides of a thin zone. Keep a coarse log-Z for filtering.
+            float boundary = epochOwnedEncoding
+                ? min(127.0, round(log2(1.0 + split) * 8.0)) + (trusted ? 128.0 : 0.0)
+                : min(255.0, round(log2(1.0 + split) * 16.0));
+            epochLayerDepth = vec4(mod(floor(code / vec3(65536.0, 256.0, 1.0)), 256.0), boundary) / 255.0;
         }
         """;
 
     private record Uniform(int nativeLocation, int clippedLocation, int type) {}
 
     final int original, program;
+    final ZonePartBuffer parts = new ZonePartBuffer();
+    private final ZonePartBuffer.Uniforms partUniforms;
     private final boolean blockBox;
     private final List<Uniform> uniforms = new ArrayList<>();
-    private final int pass, chunk, output, nearFar, rayOrigin, rayU, rayV, columns, columnCount, vertical, horizontal;
-    private final int opaqueDepth, peerDepth, usePeer, peerRect, opaqueParticle;
+    private final int layer, special, capture, chunk, output, nearFar, rayOrigin, rayU, rayV, columns, columnCount, vertical;
+    private final int opaqueDepth, peerDepth, usePeer, peerRect, opaqueParticle, ownedEncoding, ownedDraw;
+    private final int modelDepth, models, noSplit;
+    private final int atlas, listRect, order, blend;
 
     ZoneTranslucentShader(int original) {
         this(original, false);
     }
 
     ZoneTranslucentShader(int original, boolean blockBox) {
-        if (original == 0) throw new IllegalArgumentException("时区透明层未找到原生着色器");
         this.original = original;
         this.blockBox = blockBox;
-        program = link(original, blockBox);
+        int candidate = 0;
+        if (ZoneFragmentAtlas.supported() && (original == 0 || glGetFragDataLocation(original, "fragColor") >= 0)) {
+            try { candidate = original == 0 ? batchProgram(blockBox, true) : link(original, blockBox, true); }
+            catch (RuntimeException unsupported) {
+                ZoneRenderSession.diagnostic("zoneFragmentShaderFallback", unsupported.toString());
+            }
+        }
+        program = candidate != 0 ? candidate : original == 0 ? batchProgram(blockBox, false) : link(original, blockBox, false);
         try {
-            pass = location("epochPass");
+            atlas = location("epochAtlas");
+            listRect = location("epochListRect");
+            order = location("epochOrder");
+            blend = location("epochBlend");
+            layer = location("epochLayer");
+            special = location("epochSpecial");
+            capture = location("epochCapture");
             opaqueParticle = location("epochOpaqueParticle");
+            ownedEncoding = location("epochOwnedEncoding");
+            ownedDraw = location("epochOwnedDraw");
+            noSplit = location("epochNoSplit");
+            modelDepth = location("epochModelDepth");
+            models = location("epochModels");
             chunk = location("ChunkOffset");
             output = location("epochOutputSize");
             nearFar = location("epochNearFar");
@@ -119,20 +230,31 @@ final class ZoneTranslucentShader implements AutoCloseable {
             rayV = location("epochRayV");
             columns = location("epochColumns[0]");
             columnCount = location("epochColumnCount");
-            vertical = location(blockBox ? "epochPartHigh[0]" : "epochVertical");
-            horizontal = blockBox ? location("epochPartLow[0]") : -1;
+            vertical = location("epochVertical");
+            partUniforms = blockBox ? new ZonePartBuffer.Uniforms(program) : null;
             opaqueDepth = location("epochOpaqueDepth");
             peerDepth = location("epochPeerDepth");
             usePeer = location("epochUsePeerDepth");
             peerRect = location("epochPeerRect");
-            reflectUniforms();
+            if (original != 0) reflectUniforms();
         } catch (RuntimeException failure) {
             glDeleteProgram(program);
             throw failure;
         }
     }
 
-    private static int link(int original, boolean blockBox) {
+    private static String enableFragments(String source) {
+        int version = source.indexOf("#version");
+        int insert = version == -1 ? 0 : source.indexOf('\n', version) + 1;
+        return source.substring(0, insert) + ZoneFragmentAtlas.HEADER + source.substring(insert);
+    }
+
+    private static int batchProgram(boolean box, boolean fragments) {
+        String source = BATCH + "#define NEXUS_BATCH\n" + (box ? "#define NEXUS_BLOCK_BOX\n" : "") + CLIP;
+        return ZoneOpaquePass.program(fragments ? enableFragments(source) : source, "fragColor", "epochLayerDepth");
+    }
+
+    private static int link(int original, boolean blockBox, boolean fragments) {
         try (MemoryStack memory = MemoryStack.stackPush()) {
             var attached = memory.mallocInt(glGetProgrami(original, GL_ATTACHED_SHADERS));
             var count = memory.mallocInt(1);
@@ -148,8 +270,10 @@ final class ZoneTranslucentShader implements AutoCloseable {
             int colorIndex = glGetFragDataLocation(original, "fragColor");
             String clip = colorIndex < 0 ? CLIP : CLIP.replace("epochNativeMain();",
                 "epochNativeMain(); if (epochOpaqueParticle != 0) fragColor.a = 1.0;");
-            int fragment = ZoneOpaquePass.shader(GL_FRAGMENT_SHADER, main.replaceFirst("void epochNativeMain()")
-                + (blockBox ? "\n#define NEXUS_BLOCK_BOX\n" : "") + clip);
+            String source = main.replaceFirst("void epochNativeMain()")
+                + (blockBox ? "\n#define NEXUS_BLOCK_BOX\n" : "")
+                + clip;
+            int fragment = ZoneOpaquePass.shader(GL_FRAGMENT_SHADER, fragments ? enableFragments(source) : source);
             int output = glCreateProgram();
             try {
                 glAttachShader(output, fragment);
@@ -165,6 +289,7 @@ final class ZoneTranslucentShader implements AutoCloseable {
                     if (index >= 0) glBindAttribLocation(output, index, attribute);
                 }
                 if (colorIndex >= 0) glBindFragDataLocation(output, colorIndex, "fragColor");
+                glBindFragDataLocation(output, 1, "epochLayerDepth");
                 glLinkProgram(output);
                 if (glGetProgrami(output, GL_LINK_STATUS) != GL_TRUE) throw new IllegalStateException(glGetProgramInfoLog(output));
                 return output;
@@ -198,8 +323,13 @@ final class ZoneTranslucentShader implements AutoCloseable {
         if (source >= 0 && target >= 0) uniforms.add(new Uniform(source, target, type));
     }
 
-    void prepare(ZoneCameraMath.CameraFramePacket camera, ZoneCameraMath.ScissorRect peerClip, boolean peerAvailable) {
+    void prepare(ZoneCameraMath.CameraFramePacket camera, ZoneCameraMath.ScissorRect clip, boolean inside,
+                 ZoneCameraMath.ScissorRect peerClip, boolean peerAvailable, boolean single) {
         glUseProgram(program);
+        if (original == 0) {
+            glUniform1i(location("epochBatchColor"), 0);
+            glUniform1i(location("epochBatchDepth"), 1);
+        }
         try (MemoryStack memory = MemoryStack.stackPush()) {
             var floats = memory.mallocFloat(16);
             for (Uniform field : uniforms) {
@@ -234,7 +364,11 @@ final class ZoneTranslucentShader implements AutoCloseable {
                 }
             }
         }
-        glUniform2f(output, camera.width, camera.height);
+        glUniform2f(output, Math.max(1, camera.width / 2), Math.max(1, camera.height / 2));
+        glUniform1i(special, inside ? 1 : 0);
+        glUniform1i(noSplit, single ? 1 : 0);
+        if (clip == null) glUniform4i(capture, 0, 0, camera.width, camera.height);
+        else glUniform4i(capture, clip.left, camera.height - clip.bottom, clip.right, camera.height - clip.top);
         glUniform2f(nearFar, camera.nearPlane, camera.farPlane);
         var base = camera.ray(0, camera.height);
         var right = camera.ray(camera.width, camera.height);
@@ -246,7 +380,7 @@ final class ZoneTranslucentShader implements AutoCloseable {
         var eye = camera.eye();
         if (blockBox) {
             try (MemoryStack memory = MemoryStack.stackPush()) {
-                ZoneMainComposite.uploadParts(box, eye, horizontal, vertical, columnCount, memory);
+                try (var scratch = RenderScratch.open()) { parts.upload(partUniforms, box, eye, columnCount, scratch); }
             }
         } else {
             glUniform2f(vertical, (float) (box.minY - eye.y), (float) (box.maxY - eye.y));
@@ -258,6 +392,7 @@ final class ZoneTranslucentShader implements AutoCloseable {
             glUniform1i(columnCount, box.columns().size());
         }
         glUniform1i(opaqueDepth, DEPTH_UNIT);
+        glUniform1i(modelDepth, MODEL_UNIT);
         glUniform1i(peerDepth, PEER_DEPTH_UNIT);
         glUniform1i(usePeer, peerAvailable ? 1 : 0);
         if (peerClip == null) glUniform4i(peerRect, 0, 0, camera.width, camera.height);
@@ -268,9 +403,28 @@ final class ZoneTranslucentShader implements AutoCloseable {
         vector(chunk, x - origin.x, y - origin.y, z - origin.z);
     }
 
-    void pass(int selected) { glUniform1i(pass, selected); }
+    void layer(int selected) { glUniform1i(layer, selected); }
+    void order(int serial) { glUniform1i(order, serial); }
+
+    boolean canStore() { return atlas >= 0; }
+    void layerSize(int width, int height) { glUniform2f(output, width, height); }
+
+    void fragments(int unit, ZoneFrameWire.Area area, int width, int height, int serial, int mode) {
+        layer(-1);
+        layerSize(width, height);
+        glUniform1i(atlas, unit);
+        glUniform4i(listRect, area.left(), height - area.bottom(), area.width(), area.height());
+        glUniform1i(order, serial);
+        glUniform1i(blend, mode);
+    }
 
     void opaqueParticle(boolean opaque) { glUniform1i(opaqueParticle, opaque ? 1 : 0); }
+
+    void ownership(boolean encoding, boolean trusted, boolean withModels) {
+        glUniform1i(ownedEncoding, encoding ? 1 : 0);
+        glUniform1i(ownedDraw, encoding && trusted ? 1 : 0);
+        glUniform1i(models, encoding && withModels ? 1 : 0);
+    }
 
     private static void vector(int location, double x, double y, double z) {
         glUniform3f(location, (float) x, (float) y, (float) z);
@@ -278,5 +432,5 @@ final class ZoneTranslucentShader implements AutoCloseable {
 
     private int location(String name) { return glGetUniformLocation(program, name); }
 
-    @Override public void close() { glDeleteProgram(program); }
+    @Override public void close() { parts.close(); glDeleteProgram(program); }
 }

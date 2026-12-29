@@ -12,7 +12,7 @@ public final class EggPayload {
     public static final String HATCH_CHICK = "NexusEggHatchChick";
     private static final String FORCED_AGE = "@chicken_forced_age";
     private static final List<String> FIELDS = Arrays.asList("Age","ForcedAge","IsChickenJockey","EggLayTime");
-    private static final List<String> VERSIONS = Arrays.asList("1.7.10","1.12.2","1.16.5","1.18.2","1.20.1");
+    private static final List<String> VERSIONS = GameVersion.CODECS;
 
     private EggPayload() {}
 

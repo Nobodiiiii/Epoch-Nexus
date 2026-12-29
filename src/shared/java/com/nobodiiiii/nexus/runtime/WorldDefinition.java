@@ -50,12 +50,17 @@ public final class WorldDefinition {
         return definition;
     }
 
-    public static JsonObject forBinding(JsonObject binding) throws IOException {
-        Path path = Path.of(string(binding, "authority")).resolve("published-view.json");
-        JsonObject view = AtomicFiles.readObject(path);
-        if (!string(binding, "worldId").equals(string(view, "worldId")))
-            throw new IllegalArgumentException("Mismatched published world identity");
-        return view.getAsJsonObject("definition");
+    static JsonObject current(JournalTables db) {
+        return db.transaction(false, () -> {
+            var row = db.row("SELECT selected,definition FROM @world");
+            if (row == null || row.bytes(1) == null || row.bytes(1).length == 0)
+                throw new IllegalArgumentException("World definition is not ready");
+            var definition = parse(row.bytes(1)).getAsJsonObject();
+            String selected = row.string(0);
+            if (selected == null || selected.isEmpty()) return definition;
+            var snapshot = compressed(WorldStore.findCheckpoint(db, selected).snapshot()).getAsJsonObject();
+            return overlay(definition, snapshot.getAsJsonObject("settings").getAsJsonObject("values"));
+        });
     }
 
     static JsonObject overlay(JsonObject definition, JsonObject settings) {

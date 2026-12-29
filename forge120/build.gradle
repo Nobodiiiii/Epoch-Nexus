@@ -8,3 +8,7 @@ ext.javaMajor = 17
 ext.mappingChannel = 'official'
 ext.mappingVersion = '1.20.1'
 apply from: '../gradle/forge.gradle'
+sourceSets.main.java.srcDir '../src/modern/120plus/java'
+tasks.named('jar', Jar) {
+    manifest { attributes 'MixinConfigs': 'epoch_nexus.features.mixins.json' }
+}

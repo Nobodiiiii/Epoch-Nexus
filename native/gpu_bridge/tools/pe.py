@@ -17,16 +17,19 @@ EXPORTS = {
 USER32_IMPORTS = {
     "WindowFromDC", "GetWindowThreadProcessId", "GetWindowRect", "GetForegroundWindow",
     "GetClientRect", "ClientToScreen", "IsZoomed",
+    "MonitorFromWindow", "GetMonitorInfoW", "GetWindowLongW", "SetWindowLongW",
     "IsWindowVisible", "IsIconic", "ShowWindow", "SetWindowPos", "AllowSetForegroundWindow",
     "SetForegroundWindow", "MapVirtualKeyW", "GetKeyState",
 }
 STATIC_IMPORTS = {
+    "advapi32.dll": {"OpenProcessToken", "GetTokenInformation", "EqualSid"},
     "user32.dll": USER32_IMPORTS,
     "opengl32.dll": {"wglGetCurrentDC"},
     "kernel32.dll": {
         "LoadLibraryExW", "GetProcAddress", "QueryPerformanceCounter", "QueryPerformanceFrequency",
-        "GetCurrentProcess", "GetCurrentProcessId", "OpenProcess", "GetProcessTimes", "DuplicateHandle",
-        "CloseHandle", "WaitForSingleObject", "TryAcquireSRWLockExclusive", "AcquireSRWLockExclusive",
+        "GetCurrentProcess", "GetCurrentProcessId", "GetCurrentThreadId", "OpenProcess", "GetProcessTimes", "DuplicateHandle",
+        "CloseHandle", "WaitForSingleObject", "WaitForMultipleObjects", "CreateFileMappingW", "MapViewOfFile",
+        "UnmapViewOfFile", "CreateEventW", "SetEvent", "TryAcquireSRWLockExclusive", "AcquireSRWLockExclusive",
         "ReleaseSRWLockExclusive", "ExitProcess", "GetStdHandle", "WriteFile",
     },
     "msvcrt.dll": {"memcpy", "memset", "memmove", "memcmp"},
@@ -163,7 +166,7 @@ def validate_dll(data):
 
 
 def manifest(data):
-    return {"abi": 1, "arch": "windows-x86_64", "sha256": sha256(data).hexdigest(), "size": len(data)}
+    return {"abi": 2, "arch": "windows-x86_64", "sha256": sha256(data).hexdigest(), "size": len(data)}
 
 
 def manifest_bytes(data):

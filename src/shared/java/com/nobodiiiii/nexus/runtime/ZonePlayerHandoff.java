@@ -21,6 +21,8 @@ import static com.nobodiiiii.nexus.runtime.WorldJson.*;
 public final class ZonePlayerHandoff {
     @FunctionalInterface public interface Journal {
         JsonElement call(String operation, JsonObject arguments, UUID request) throws IOException;
+        /** Some native stores require a physical writer lock in addition to the journal epoch. */
+        default boolean exclusiveNativeLease() { return false; }
     }
     @FunctionalInterface public interface StageObserver {
         void record(ZoneTelemetry.Event event, UUID crossing, long playerEpoch, long inputSequence);
@@ -110,7 +112,7 @@ public final class ZonePlayerHandoff {
     }
 
     public synchronized Grant crossPrepared(Endpoint source, Endpoint destination, ZonePreparedHandoff.Ticket ticket,
-                                            long finalInput, JsonObject safeMainPosition, Consumer<JsonObject> journal) throws Exception {
+                                            long finalInput, JsonObject safeMainPosition, Consumer<JsonObject> onCommit) throws Exception {
         if (!(source.player() instanceof PreparedPlayer nativeSource) || !(destination.player() instanceof PreparedPlayer nativeTarget)
             || !matches(source, ticket.source()) || !matches(destination, ticket.target()) || !ticket.player().equals(player))
             throw new IOException("快路径端点与准备票据不匹配");
@@ -148,12 +150,13 @@ public final class ZonePlayerHandoff {
             if (safeMainPosition != null && ZoneProtocol.MAIN.equals(source.scope())) args.add("safePosition", safeMainPosition);
             JsonObject committed = request(ZonePreparedHandoff.COMMIT, args, id);
             var receipt = ZonePreparedHandoff.Receipt.read(committed);
-            if (!receipt.matches(prepared)) throw new IOException("持久回执与目标准备不匹配");
-            journal.accept(committed);
+            if (!receipt.matches(prepared)) throw new IOException("交接回执与目标准备不匹配");
+            onCommit.accept(committed);
             var demotion = nativeSource.demotePrepared(ticket, receipt);
+            if (journal.exclusiveNativeLease()) demotion.get(2, TimeUnit.SECONDS);
             nativeTarget.promotePrepared(ticket, receipt);
             observer.record(ZoneTelemetry.Event.TARGET_APPLIED, id, receipt.newEpoch(), finalInput);
-            demotion.get(2, TimeUnit.SECONDS);
+            if (!journal.exclusiveNativeLease()) demotion.get(2, TimeUnit.SECONDS);
             var authority = initial.authority().commitPrepared(id, destination.scope(), finalInput);
             var grant = new Grant(authority, destination.scopeEpoch(), seal.snapshot());
             allow(grant);
@@ -202,7 +205,6 @@ public final class ZonePlayerHandoff {
             source.player().demote(id);
             Grant committed = step(id, "commit", epoch, commit);
             observer.record(ZoneTelemetry.Event.COMMITTED, id, committed.authority().playerEpoch, finalInput);
-            observer.record(ZoneTelemetry.Event.COMMITTED_DURABLE, id, committed.authority().playerEpoch, finalInput);
             destination.player().promote(id, committed.authority().playerEpoch, committed.snapshot().deepCopy());
             allow(committed);
             interrupted = null;
@@ -222,11 +224,12 @@ public final class ZonePlayerHandoff {
         if (rollbackIfUncommitted(crossing, current)) return;
         if (current == null || !crossing.id().equals(current.authority().crossingId)
                 || current.authority().playerEpoch != Math.addExact(crossing.sourcePlayerEpoch(), 1))
-            throw new IOException("待恢复的跨界事务与持久写权不一致");
+            throw new IOException("待恢复的跨界事务与当前写权不一致");
         if (crossing.seal() != null && crossing.source().player() instanceof PreparedPlayer nativeSource) {
             var seal = crossing.seal();
-            nativeSource.demotePrepared(seal.ticket(), new ZonePreparedHandoff.Receipt(crossing.id(),
+            var demotion = nativeSource.demotePrepared(seal.ticket(), new ZonePreparedHandoff.Receipt(crossing.id(),
                 current.authority().playerEpoch, seal.finalInputSeq(), seal.snapshotHash()));
+            if (journal.exclusiveNativeLease()) demotion.get(2, TimeUnit.SECONDS);
         }
         recover(crossing.destination(), current);
     }
@@ -298,6 +301,17 @@ public final class ZonePlayerHandoff {
     public synchronized Grant resolvePresentation(UUID crossing, long epoch, boolean focused, String sourceScope,
                                                    JsonObject sourcePosition) throws IOException {
         var current = persisted();
+        // The journal may have committed just before its reply was lost. Only the
+        // still outstanding crossing can adopt that exact READY transition.
+        if (routing != null && routing.authority().playerEpoch == epoch && crossing.equals(routing.authority().crossingId)
+            && current != null && current.authority().phase == ZoneProtocol.Phase.READY
+            && current.authority().lastInputSeq == routing.authority().lastInputSeq
+            && current.authority().playerEpoch == (focused ? epoch : Math.addExact(epoch, 1))
+            && current.authority().scope.equals(focused ? routing.authority().scope : sourceScope)) {
+            allow(current);
+            interrupted = null;
+            return current;
+        }
         if (current == null || current.authority().playerEpoch != epoch || !crossing.equals(current.authority().crossingId)
             || current.authority().phase != ZoneProtocol.Phase.COMMITTED && current.authority().phase != ZoneProtocol.Phase.RECOVERING)
             return null;

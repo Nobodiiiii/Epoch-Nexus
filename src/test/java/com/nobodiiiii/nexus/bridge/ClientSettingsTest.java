@@ -16,6 +16,7 @@ public final class ClientSettingsTest {
         settings.maxFps = -1;
         settings.renderDistance = -8;
         settings.fov = 200.0;
+        settings.fovEffectScale = -1.0;
         settings.gamma = -0.5;
         settings.mouseSensitivity = Double.NaN;
         settings.chatVisibility = 100;
@@ -32,7 +33,7 @@ public final class ClientSettingsTest {
                 "Language lookup did not return the asset's exact spelling");
         check(ClientSettings.matchLanguage("fr_fr", Collections.singletonList("en_US")) == null, "Unavailable language matched");
         check(settings.guiScale == 16 && settings.maxFps == 10 && settings.renderDistance == 2
-                && settings.fov == 110 && settings.gamma == 0 && settings.chatVisibility == 2, "Settings did not clamp");
+                && settings.fov == 110 && settings.fovEffectScale == 0 && settings.gamma == 0 && settings.chatVisibility == 2, "Settings did not clamp");
         check(settings.mainHand == null && settings.mouseSensitivity == null, "Invalid option survived validation");
         check(settings.soundLevels.size() == 2 && settings.soundLevels.get("master") == 0f
                 && settings.soundLevels.get("music") == 1f, "Sound validation failed");
@@ -53,6 +54,7 @@ public final class ClientSettingsTest {
         modern.reducedDebugInfo = true;
         modern.soundLevels = Collections.singletonMap("voice", 0.25f);
         modern.fov = 93.0;
+        modern.fovEffectScale = 0.6;
         modern.bobView = true;
 
         ClientSettings legacy = new ClientSettings();
@@ -61,17 +63,20 @@ public final class ClientSettingsTest {
         legacy.graphicsMode = 1;
         legacy.renderClouds = 2;
         legacy.ao = 1;
-        legacy.fov = 70.0;
-        legacy.bobView = false;
-        System.setProperty("nexus.fixedView", "true");
-        try { legacy.mergeFromPrior(modern, "1.7.10"); }
-        finally { System.clearProperty("nexus.fixedView"); }
+        legacy.fov = modern.fov;
+        legacy.bobView = modern.bobView;
+        legacy.mergeFromPrior(modern, "1.7.10");
         check(modern.contentFingerprint().equals(legacy.contentFingerprint()), "Legacy capture lost canonical options");
 
         ClientSettings returning = new ClientSettings();
         returning.ao = 2;
+        returning.fov = 86.0;
+        returning.bobView = false;
+        returning.fovEffectScale = 0.0;
         returning.mergeFromPrior(legacy, "1.20.1");
         check(returning.ao == 1, "Boolean AO lost its previous detail");
+        check(returning.fov == 86 && !returning.bobView && returning.fovEffectScale == 0,
+                "Previous settings overwrote the player's current view");
         legacy.graphicsMode = 0;
         legacy.renderClouds = 0;
         legacy.guiScale = 2;

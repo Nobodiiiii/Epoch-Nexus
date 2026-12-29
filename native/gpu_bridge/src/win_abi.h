@@ -37,6 +37,12 @@ __declspec(dllimport) Bool GetProcessTimes(Handle, WinTime *, WinTime *, WinTime
 __declspec(dllimport) Bool DuplicateHandle(Handle, Handle, Handle, Handle *, U32, Bool, U32);
 __declspec(dllimport) Bool CloseHandle(Handle);
 __declspec(dllimport) U32 WaitForSingleObject(Handle, U32);
+__declspec(dllimport) U32 WaitForMultipleObjects(U32, const Handle *, Bool, U32);
+__declspec(dllimport) Handle CreateFileMappingW(Handle, void *, U32, U32, U32, const wchar_t *);
+__declspec(dllimport) void *MapViewOfFile(Handle, U32, U32, U32, size_t);
+__declspec(dllimport) Bool UnmapViewOfFile(const void *);
+__declspec(dllimport) Handle CreateEventW(void *, Bool, Bool, const wchar_t *);
+__declspec(dllimport) Bool SetEvent(Handle);
 __declspec(dllimport) uint8_t TryAcquireSRWLockExclusive(void **);
 __declspec(dllimport) void AcquireSRWLockExclusive(void **);
 __declspec(dllimport) void ReleaseSRWLockExclusive(void **);
@@ -50,8 +56,9 @@ constexpr U32 PROCESS_DUP_HANDLE = 0x0040, PROCESS_QUERY_LIMITED_INFORMATION = 0
 constexpr U32 PROCESS_SHARE = PROCESS_DUP_HANDLE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE;
 static_assert(PROCESS_SHARE == 0x101040, "GPU sharing requires only duplication, creation-time checks and exit monitoring");
 constexpr Hr WAIT_TIMEOUT = 258, WAIT_ABANDONED = 128;
+constexpr U32 PAGE_READWRITE = 0x04, FILE_MAP_ALL_ACCESS = 0x000F001F;
 constexpr U32 SHARE_READ_WRITE = 0x80000001u, GENERIC_ALL_ACCESS = 0x10000000u;
-constexpr U32 MISC_KEYED = 0x100, MISC_NT = 0x800;
+constexpr U32 MISC_SHARED = 0x2, MISC_KEYED = 0x100, MISC_NT = 0x800;
 constexpr U32 DX_RGBA8 = 28, DX_R32F = 41;
 constexpr U32 GL_TEXTURE_2D_ID = 0x0DE1, GL_RGBA8_ID = 0x8058, GL_R32F_ID = 0x822E;
 
@@ -129,7 +136,10 @@ struct WglApi {
     Bool (*unlock)(Handle, int, Handle *);
 };
 
-enum Phase { FREE, WRITING, GL_WRITE, COPY_WRITE, PUBLISHED, COPY_READ, READING, GL_READ, RELEASE_PENDING };
+enum Phase { FREE, WRITING, GL_WRITE, COPY_WRITE, PUBLISHED, COPY_READ, DISCARD_READ, READING, GL_READ, RELEASE_PENDING };
+
+// Internal JNI hint. The public ABI still transfers all planes over the full viewport.
+struct CopyArea { U32 left, top, right, bottom, planes; };
 
 struct Plane {
     void *texture, *local, *key;
@@ -143,6 +153,7 @@ struct Slot {
     Handle shared_ready, shared_releasing;
     U32 semaphore_ready, semaphore_release, keys;
     U64 cycle, published;
+    CopyArea area;
     Phase phase;
     bool publish, gl_locked;
 };
@@ -176,3 +187,5 @@ bool wgl_lock(Stream &stream, Slot &slot);
 bool wgl_unlock(Stream &stream, Slot &slot);
 Hr create_texture(Stream &stream, U32 plane, bool shared, void **out);
 bool owner_context(const Stream &stream);
+int32_t begin_write(ngb_stream id, U32 index, U64 cycle, NgbViewV1 *out, const CopyArea *area);
+int32_t begin_read(ngb_stream id, U32 index, U64 cycle, NgbViewV1 *out, bool announced, const CopyArea *area);

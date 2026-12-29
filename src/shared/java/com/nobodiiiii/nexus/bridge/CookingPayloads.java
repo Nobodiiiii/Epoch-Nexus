@@ -17,7 +17,7 @@ final class CookingPayloads {
     }
 
     static boolean knownVersion(String version) {
-        return old(version) || "1.16.5".equals(version) || "1.18.2".equals(version) || "1.20.1".equals(version);
+        return GameVersion.find(version) != null;
     }
 
     private static boolean old(String version) {

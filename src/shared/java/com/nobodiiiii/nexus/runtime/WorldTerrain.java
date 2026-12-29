@@ -1,5 +1,7 @@
 package com.nobodiiiii.nexus.runtime;
 
+import com.nobodiiiii.nexus.bridge.GameVersion;
+
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonNull;
@@ -24,11 +26,22 @@ import static com.nobodiiiii.nexus.runtime.WorldStore.*;
 final class WorldTerrain {
     private static final HexFormat HEX = HexFormat.of();
     private static final int[][] WARM_OFFSETS = {{0,0},{-1,0},{1,0},{0,-1},{0,1},{-1,-1},{1,1},{-1,1},{1,-1}};
-    private static final Set<String> TALL_VERSIONS = Set.of("1.18.2", "1.20.1");
 
     private static final class Runs {
         private final JsonArray palette = new JsonArray(), pieces = new JsonArray();
         private final Map<JsonElement,Integer> indices = new HashMap<>();
+
+        private int last = -1, count;
+
+        private JsonArray finish() {
+            if (last >= 0) {
+                pieces.add(last);
+                pieces.add(count);
+                last = -1;
+                count = 0;
+            }
+            return pieces;
+        }
 
         void append(JsonElement value, int length) {
             Integer index = indices.get(value);
@@ -37,13 +50,9 @@ final class WorldTerrain {
                 indices.put(value, index);
                 palette.add(value);
             }
-            int size = pieces.size();
-            if (size > 0 && pieces.get(size - 2).getAsInt() == index)
-                pieces.set(size - 1, value(pieces.get(size - 1).getAsInt() + length));
-            else {
-                pieces.add(index);
-                pieces.add(length);
-            }
+            if (last != index) finish();
+            last = index;
+            count += length;
         }
 
         void merge(JsonArray domain) {
@@ -51,8 +60,8 @@ final class WorldTerrain {
             for (int i = 0; i < runs.size(); i += 2) append(values.get(runs.get(i).getAsInt()), runs.get(i + 1).getAsInt());
         }
 
-        JsonArray arrayPair() { return array(palette, pieces); }
-        JsonObject objectPair() { return object("palette", palette, "runs", pieces); }
+        JsonArray arrayPair() { return array(palette, finish()); }
+        JsonObject objectPair() { return object("palette", palette, "runs", finish()); }
     }
 
     private static List<JsonArray> splitRuns(JsonObject domain, int cells) {
@@ -328,7 +337,7 @@ final class WorldTerrain {
         }
         JsonObject chunk = object("schema", 3, "dimension", key.dim(), "chunkX", key.x(), "chunkZ", key.z(),
             "version", meta.string(1), "sourceInstance", meta.string(2), "y0", start * 16, "sizeY", rows.size() * 16,
-            "palette", blocks.palette, "runs", blocks.pieces, "biomes", biomes.objectPair(), "blockEntities", entities,
+            "palette", blocks.palette, "runs", blocks.finish(), "biomes", biomes.objectPair(), "blockEntities", entities,
             "appearanceSources", origins, "sectionVersions", versions, "sectionInstances", instances);
         if (light.size() != 0) chunk.add("portalLight", light);
         return object("revision", meta.number(0), "chunk", chunk);
@@ -378,8 +387,8 @@ final class WorldTerrain {
         JsonObject snapshot = checkpointSnapshot(db, checkpoint);
         String dim = string(snapshot, "dimension", OVERWORLD);
         int x = (int) Math.floor(snapshot.get("x").getAsDouble() / 16), z = (int) Math.floor(snapshot.get("z").getAsDouble() / 16);
-        boolean tall = OVERWORLD.equals(dim) && TALL_VERSIONS.contains(version);
-        int low = tall ? -4 : 0, high = tall ? 20 : 16;
+        var height = GameVersion.height(OVERWORLD.equals(dim) ? version : null);
+        int low = height.firstSection(), high = height.endSection();
         JsonArray columns = new JsonArray();
         int budget = 3 * 1024 * 1024;
         for (int[] offset : WARM_OFFSETS) {

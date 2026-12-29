@@ -12,16 +12,39 @@ import net.minecraft.world.level.chunk.LevelChunk;
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.Map;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.UUID;
 import java.util.WeakHashMap;
 
-/** A receipt is saved in the same Anvil chunk as the native balance, even across BE replacement. */
+/** Live receipts are objects. Only open operations go into the normal Anvil chunk save. */
 final class BlockBoxChunkReceipts {
-    private static final String KEY = "NexusBoxTransferReceipts";
+    private static final String KEY = "NexusBoxPendingTransfers";
+    private static final String PORTS = "NexusWorldPortBalances";
+    static boolean present(CompoundTag tag) { return tag.contains(KEY) || tag.contains(PORTS); }
+    PortStorage ports = new PortStorage();
     private static final Map<LevelChunk, BlockBoxChunkReceipts> RECORDS = Collections.synchronizedMap(new WeakHashMap<>());
     private static boolean listening;
-    private final CompoundTag receipts;
+    private final Map<UUID, Receipt> open = new HashMap<>();
+    private final Map<UUID, Receipt> recent = new LinkedHashMap<>();
+    static final int RECENT_LIMIT = 32;
 
-    private BlockBoxChunkReceipts(CompoundTag receipts) { this.receipts = receipts; }
+    BlockBoxChunkReceipts() {}
+
+    BlockBoxChunkReceipts(CompoundTag saved) {
+        for (var key : saved.getAllKeys()) {
+            var receipt = Receipt.read(JsonParser.parseString(
+                new String(saved.getByteArray(key), StandardCharsets.UTF_8)).getAsJsonObject());
+            if (!receipt.transfer().txId().toString().equals(key)) throw new IllegalArgumentException("Invalid chunk receipt id");
+            open.put(receipt.transfer().txId(), receipt);
+        }
+    }
+
+    synchronized CompoundTag snapshot() {
+        var tag = new CompoundTag();
+        open.forEach((id, receipt) -> tag.putByteArray(id.toString(), receipt.json().toString().getBytes(StandardCharsets.UTF_8)));
+        return tag;
+    }
 
     static synchronized void listen() {
         if (!listening) BoxPlatform.listenForReceipts();
@@ -39,14 +62,24 @@ final class BlockBoxChunkReceipts {
         var chunk = full(source);
         if (chunk == null) return;
         var saved = root.getCompound(KEY);
-        if (!saved.isEmpty()) RECORDS.put(chunk, new BlockBoxChunkReceipts(saved.copy()));
+        if (!saved.isEmpty() || root.contains(PORTS)) {
+            var page = new BlockBoxChunkReceipts(saved);
+            page.ports = PortStorage.read(root.getByteArray(PORTS),chunk.getPos().x,chunk.getPos().z);
+            RECORDS.put(chunk,page);
+        }
     }
 
     static void save(ChunkAccess source, CompoundTag root) {
         var chunk = full(source);
         if (chunk == null) return;
         var records = RECORDS.get(chunk);
-        if (records != null && !records.receipts.isEmpty()) root.put(KEY, records.receipts.copy());
+        if (records == null) return;
+        var saved = records.snapshot();
+        if (saved.isEmpty()) root.remove(KEY);
+        else root.put(KEY, saved);
+        byte[] balances = records.ports.snapshot();
+        if (balances == null) root.remove(PORTS);
+        else root.putByteArray(PORTS,balances);
     }
 
     private static LevelChunk full(ChunkAccess source) {
@@ -55,20 +88,29 @@ final class BlockBoxChunkReceipts {
 
     static BlockBoxChunkReceipts of(LevelChunk chunk) {
         if (!(chunk.getLevel() instanceof ServerLevel level) || !BlockBoxWorldStore.receiptColumn(level, chunk.getPos())) return null;
-        return RECORDS.computeIfAbsent(chunk, ignored -> new BlockBoxChunkReceipts(new CompoundTag()));
+        return RECORDS.computeIfAbsent(chunk, ignored -> new BlockBoxChunkReceipts());
     }
 
-    Receipt read(Transfer transfer) {
-        var bytes = receipts.getByteArray(transfer.txId().toString());
-        if (bytes.length == 0) return null;
-        var receipt = Receipt.read(JsonParser.parseString(new String(bytes, StandardCharsets.UTF_8)).getAsJsonObject());
-        if (!receipt.transfer().equals(transfer)) throw new IllegalArgumentException("原生回执绑定另一笔转运");
+    synchronized Receipt read(Transfer transfer) {
+        var receipt = open.get(transfer.txId());
+        if (receipt == null) receipt = recent.get(transfer.txId());
+        if (receipt != null && !receipt.transfer().equals(transfer))
+            throw new IllegalArgumentException("原生回执绑定另一笔转运");
         return receipt;
     }
 
-    void record(Transfer transfer, Receipt receipt) {
-        String id = transfer.txId().toString();
-        if (receipt == null) receipts.remove(id);
-        else receipts.putByteArray(id, receipt.json().toString().getBytes(StandardCharsets.UTF_8));
+    synchronized void record(Transfer transfer, Receipt receipt) {
+        if (!transfer.equals(receipt.transfer())) throw new IllegalArgumentException("Mismatched chunk receipt");
+        open.put(transfer.txId(), receipt);
+    }
+
+    /** Forget only after coordinator confirmation, never on a timer or merely on target credit. */
+    synchronized boolean completed(UUID id) {
+        var receipt = open.get(id);
+        if (receipt == null || receipt.state() == BoundaryTransferLedger.ReceiptState.DEBITED) return false;
+        open.remove(id);
+        recent.put(id, receipt);
+        if (recent.size() > RECENT_LIMIT) recent.remove(recent.keySet().iterator().next());
+        return true;
     }
 }

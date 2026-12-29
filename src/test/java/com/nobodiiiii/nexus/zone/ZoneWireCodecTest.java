@@ -72,14 +72,14 @@ public final class ZoneWireCodecTest {
     }
 
     private static void control() {
-        var hello = new TransportHello(WireCodec.VERSION, WireCodec.VERSION,
+        var hello = new TransportHello(WireCodec.VERSION, TransportHello.FRAME_VERSION,
             Backend.EXT.mask | Backend.WGL.mask, BUDGET);
         byte[] bytes = WireCodec.encode(hello);
-        check(Arrays.equals(bytes, hex("4e585752 0100 0200 0d000000 0100 0100 03000000 00006006 00")),
+        check(Arrays.equals(bytes, hex("4e585752 0100 0200 0d000000 0100 0500 03000000 00008008 00")),
             "transport hello golden bytes");
         var peer = WireCodec.decodeTransportHello(bytes);
         check(Arrays.equals(bytes, WireCodec.encode(peer)) && peer.frameBudget == BUDGET
-            && peer.backendMask == 3 && peer.frameVersion == WireCodec.VERSION && peer.controlVersion == WireCodec.VERSION,
+            && peer.backendMask == 3 && peer.frameVersion == TransportHello.FRAME_VERSION && peer.controlVersion == WireCodec.VERSION,
             "separate GPU frame and control versions");
         invalid(() -> WireCodec.decodeTransportHello(withByte(bytes, bytes.length - 1, 1)));
 
@@ -118,16 +118,18 @@ public final class ZoneWireCodecTest {
     }
 
     private static void sceneSlot() {
-        var layout = new FrameLayout(3840, 2001, 31, 11, 3839, 2000, ColorSpace.LINEAR,
-            Format.RGBA8, Format.R32F, Format.RGBA8);
+        var layout = new FrameLayout(3840, 2001, 31, 11, 3839, 2000, ColorSpace.LINEAR_FRAGMENTS,
+            Format.RGBA8, Format.R32F, Format.RGBA8, Format.RGBA8);
         var frame = WireCodec.decodeFrameNotice(WireCodec.encode(new FrameNotice(GOLDEN_STAMP, layout, 41, 1, 41)), BUDGET);
         var stamp = new ZoneFrameWire.Stamp(frame);
         var area = new ZoneFrameWire.Area(frame.layout);
         check(stamp.width() == 3840 && stamp.height() == 2001 && stamp.cameraSampleId() == GOLDEN_STAMP.cameraSampleId
             && frame.slot == 1 && frame.cycle == 41 && area.equals(new ZoneFrameWire.Area(31, 11, 3839, 2000))
             && frame.layout.format(0) == Format.RGBA8 && frame.layout.format(1) == Format.R32F
-            && frame.layout.format(2) == Format.RGBA8 && area.bytes(3) == layout.payloadBytes(),
-            "the three planes share one slot, one crop and one generation");
+            && frame.layout.format(2) == Format.RGBA8 && frame.layout.format(3) == Format.RGBA8
+            && frame.layout.colorSpace == ColorSpace.LINEAR_FRAGMENTS
+            && frame.layout.planeCount() == 4 && area.bytes(4) == layout.payloadBytes(),
+            "the four planes share one slot, one crop and one generation");
     }
 
     private static void clockDomains() {
@@ -143,6 +145,9 @@ public final class ZoneWireCodecTest {
         var firstQpc = new Clock(ClockKind.WINDOWS_QPC, domain, 200, 10_000);
         var lastQpc = new Clock(ClockKind.WINDOWS_QPC, domain, 400, 10_000);
         check(ZoneTelemetry.elapsedMillis(firstQpc, lastQpc) == 20, "QPC frequency conversion");
+        var durations = new ZoneTelemetry.Durations();
+        for (int i=1; i<200; i++) durations.add(i*1000L);
+        check(durations.add(200_000).equals("us n=128 p50=136 p95=194 p99=199"), "bounded interaction timings");
         var timeline = new ZoneTelemetry.Timeline("session", "main");
         timeline.recordFrame(Event.CAMERA_RECEIVED, receipt, 9, 2, 10, -1, "camera", null, null);
         var sample = timeline.snapshot().get(0);

@@ -17,6 +17,7 @@ public final class BridgeFiles {
         public String id, action, path, sessionId, worldId, transactionId, checkpoint, token, dimension;
         public String zoneScope;
         public String zoneCrossing;
+        public String zoneSwitchFailure;
         public String zoneBorderMode, zoneBorderPhase;
         public JsonObject zoneLanding;
         public JsonObject zonePart;
@@ -260,7 +261,7 @@ public final class BridgeFiles {
         data.put("sessionId", System.getProperty("nexus.sessionId", "")); data.put("worldId", System.getProperty("nexus.worldId", ""));
         data.put("transactionId", transactionId);
         data.put("windowHandle", windowHandle); data.put("clientReady", clientReady);
-        data.put("updatedAt", System.currentTimeMillis()); data.put("diagnostics", new LinkedHashMap<String,Object>(diagnostics));
+        data.put("updatedAt", System.currentTimeMillis()); data.put("diagnostics", RuntimeDiagnostics.snapshot(diagnostics));
         JsonObject response = zoneResponses.get(lastId);
         if (response != null) data.put("zoneResponse", response);
         return data;
@@ -277,6 +278,7 @@ public final class BridgeFiles {
         data.remove("zoneResponse");
         long now=System.currentTimeMillis();
         if(transition || lastMirror==0 || now-lastMirror>=2000) {
+            RuntimeDiagnostics.append(data);
             write(directory.resolve("status.json"),data); lastMirror=now;
         }
     }

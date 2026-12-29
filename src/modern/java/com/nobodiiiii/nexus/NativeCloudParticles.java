@@ -14,7 +14,6 @@ import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.entity.AreaEffectCloud;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.item.ItemStack;
-import net.minecraftforge.registries.ForgeRegistries;
 
 /** Allows the native block-option serializer to expand defaults after the option is verified. */
 final class NativeCloudParticles {
@@ -26,9 +25,9 @@ final class NativeCloudParticles {
         if (!(entity instanceof AreaEffectCloud cloud) || !(cloud.getParticle() instanceof ItemParticleOption item)
                 || item.getType() != ParticleTypes.ITEM) return;
         ItemStack stack = item.getItem();
-        ResourceLocation id = ForgeRegistries.ITEMS.getKey(stack.getItem());
+        ResourceLocation id = ModernPlatform.itemId(stack);
         if (stack.isEmpty() || id == null) return;
-        CompoundTag nbt = stack.getTag();
+        CompoundTag nbt = ModernPlatform.data(stack);
         // 1.18 ItemInput.serialize creates a buffer with the numeric ID as capacity.
         saved.putString("Particle", "minecraft:item " + id + (nbt == null ? "" : nbt.toString()));
     }
@@ -45,7 +44,7 @@ final class NativeCloudParticles {
         StringReader reader = new StringReader(encoded);
         if (parser.parse(reader) instanceof ItemParticleOption wanted && !reader.canRead()
                 && wanted.getType() == actual.getType()
-                && wanted.getItem().save(new CompoundTag()).equals(actual.getItem().save(new CompoundTag()))) {
+                && ModernPlatform.save(wanted.getItem()).equals(ModernPlatform.save(actual.getItem()))) {
             view.confirmCloudParticle(encoded, command);
             expected.putString("Particle", command);
         }

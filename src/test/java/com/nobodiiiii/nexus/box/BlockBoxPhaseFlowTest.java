@@ -1,5 +1,6 @@
 package com.nobodiiiii.nexus.box;
 
+import com.nobodiiiii.nexus.bridge.TestFiles;
 import com.google.gson.JsonObject;
 import com.nobodiiiii.nexus.runtime.AtomicFiles;
 import com.nobodiiiii.nexus.runtime.ZonePlayerHandoff;
@@ -7,12 +8,12 @@ import com.nobodiiiii.nexus.zone.ZoneBounds;
 import com.nobodiiiii.nexus.zone.ZoneInteractionRules;
 import com.nobodiiiii.nexus.zone.ZoneMotionSignal;
 import com.nobodiiiii.nexus.zone.ZoneProtocol;
+import com.nobodiiiii.nexus.zone.ZoneSpatialIndex;
 
 import java.io.IOException;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.UUID;
@@ -36,10 +37,12 @@ public final class BlockBoxPhaseFlowTest {
             }
             check(main.get(outside).equals("main:unique_state_and_nbt") && !peer.containsKey(outside), "同一列只搬盒内");
             manifest = phase(root, zone, BlockBoxManifest.State.ACTIVE);
-            var changed = new ProxyDeltaBatch(zone, 2, 1, 1, List.of(new ProxyDeltaBatch.Change(1, 64, 1, ProxyBlockFlags.AIR)));
-            var wire = ProxyDeltaBatch.read(changed.json());
-            wire.validateFor(manifest);
-            check(wire.changes().get(0).flags().equals(ProxyBlockFlags.AIR), "在线增量可移除占位块");
+            var mask = new java.util.BitSet();
+            mask.set(ZoneSpatialIndex.local(1, 64, 1));
+            var page = new BoxWire.Page(new ZoneSpatialIndex.Section(0, 4, 0), 1, mask, new short[]{0});
+            var changed = new BoxWire.Delta(1, List.of(page));
+            var wire = (BoxWire.Delta) BoxWire.decode(manifest, BoxWire.encode(manifest, changed));
+            check(wire.pages().get(0).cells().equals(mask) && wire.pages().get(0).value(0) == 0, "在线增量可移除占位块");
             phase(root, zone, BlockBoxManifest.State.DEGRADED);
             check(BlockBoxManifest.load(root, zone).state() == BlockBoxManifest.State.DEGRADED && Files.isDirectory(manifest.peerWorld(root)),
                 "掉线保留客端原生目录");
@@ -48,7 +51,14 @@ public final class BlockBoxPhaseFlowTest {
             phase(root, zone, BlockBoxManifest.State.UNLOCKING);
             peer.put(inside, "minecraft:furnace");
             peer.forEach((pos, state) -> { if (BOUNDS.ownsBlock(pos.x, pos.y, pos.z)) main.put(pos, state); });
-            phase(root, zone, BlockBoxManifest.State.ARCHIVED);
+            try {
+                new BlockBoxManifest(zone, BOUNDS, "main-instance", "peer-instance", "1.18.2",
+                    BlockBoxManifest.State.ARCHIVED, 2, 1);
+                throw new AssertionError("不能保存仍有写权的归档");
+            } catch (IllegalArgumentException expected) { }
+            var archived = phase(root, zone, BlockBoxManifest.State.ARCHIVED);
+            check(archived.bounds().empty() && archived.layoutRevision() > manifest.layoutRevision(),
+                "归档时收回写权并发布新修订");
             check(main.get(inside).equals("minecraft:furnace") && main.get(outside).equals("main:unique_state_and_nbt"), "迁回保持盒外原样");
             check(ZoneInteractionRules.reachesPeer(BOUNDS, false, 1.5, 66, 1.5, 0, -1, 0, 4, 3.5)
                 && ZoneInteractionRules.placeOnPeer(true, false, true)
@@ -57,17 +67,20 @@ public final class BlockBoxPhaseFlowTest {
                 && !ZoneInteractionRules.clearOfBox(BOUNDS, 1.2, 64.8, 1.2, 1.8, 66.6, 1.8), "撤离用完整站姿包围盒");
             System.out.println("PASS 方块盒目录阶段、增量、六面交接日志、落脚位置和整盒迁回模型");
         } finally {
-            try (var files = Files.walk(root)) {
-                for (var path : files.sorted(Comparator.reverseOrder()).toList()) Files.deleteIfExists(path);
-            }
+            TestFiles.deleteTree(root);
         }
     }
 
     private static BlockBoxManifest phase(Path root, UUID id, BlockBoxManifest.State state) throws IOException {
-        var manifest = new BlockBoxManifest(id, BOUNDS, "main-instance", "peer-instance", "1.18.2", state, 2, 1);
-        manifest.save(root);
-        check(BlockBoxManifest.load(root, id).state() == state, "阶段原子落盘 " + state);
-        return manifest;
+        if (state == BlockBoxManifest.State.CREATING) {
+            new BlockBoxManifest(id, BOUNDS, "main-instance", "peer-instance", "1.18.2", state, 2, 1).save(root);
+        } else {
+            var current = BlockBoxManifest.load(root, id);
+            current.transition(state).replace(root, current);
+        }
+        var loaded = BlockBoxManifest.load(root, id);
+        check(loaded.state() == state, "阶段原子落盘 " + state);
+        return loaded;
     }
 
     private static void verifyHandoff(Path root, BlockBoxManifest manifest) throws Exception {

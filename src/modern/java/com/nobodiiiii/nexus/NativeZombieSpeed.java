@@ -1,6 +1,5 @@
 package com.nobodiiiii.nexus;
 
-import com.nobodiiiii.nexus.bridge.ActorLifePayloads;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.ai.attributes.AttributeInstance;
 import net.minecraft.world.entity.ai.attributes.AttributeModifier;
@@ -19,7 +18,7 @@ final class NativeZombieSpeed {
         Zombie zombie=(Zombie)entity;
         if (!zombie.isBaby()) return null;
         AttributeInstance speed=zombie.getAttribute(Attributes.MOVEMENT_SPEED);
-        AttributeModifier modifier=speed==null?null:speed.getModifier(ActorLifePayloads.BABY_ZOMBIE_SPEED_UUID);
+        AttributeModifier modifier=speed==null?null:ModernPlatform.babySpeed(speed);
         return modifier==null?null:modifier.save().toString();
     }
 }

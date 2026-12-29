@@ -5,6 +5,8 @@ import java.util.*;
 
 /** Canonical terrain only. Player, clock and rules are never applied on chunk load. */
 public final class ChunkSnapshot {
+    static final int MAX_PALETTE_CHARS = 8 * 1024 * 1024;
+    static final int MAX_PAYLOAD_CHARS = 16 * 1024 * 1024;
     public transient BlockPreservation preservation;
     transient SectionEvidence nativeEvidence;
     public List<ChunkSnapshot> parts;
@@ -123,7 +125,7 @@ public final class ChunkSnapshot {
             if (state == null || state.isEmpty() || state.length() > 65536)
                 throw new IOException("Invalid canonical block state");
             stateSize += state.length();
-            if (stateSize > 8 * 1024 * 1024) throw new IOException("Chunk palette exceeds limit");
+            if (stateSize > MAX_PALETTE_CHARS) throw new IOException("Chunk palette exceeds limit");
         }
         long payloadSize = 0;
         for (Map.Entry<String, String> entry : blockEntities.entrySet()) {
@@ -131,7 +133,7 @@ public final class ChunkSnapshot {
             String payload = entry.getValue();
             if (payload == null) throw new IOException("Missing block entity payload");
             payloadSize += payload.length();
-            if (payload.length() > 4 * 1024 * 1024 || payloadSize > 16 * 1024 * 1024)
+            if (payload.length() > 4 * 1024 * 1024 || payloadSize > MAX_PAYLOAD_CHARS)
                 throw new IOException("Chunk block entity payload exceeds limit");
         }
         if (biomes == null) throw new IOException("Missing canonical biomes");

@@ -64,7 +64,15 @@ public final class ZoneAccess {
         if (box == data.has("columnNative")) throw new IOException("Expected a single zone storage type");
         var binding = mainBinding(data.get(box ? "boxNative" : "columnNative").getAsString(),
             data.get("worldId").getAsString(), data.get("authority").getAsString());
-        writable(Path.of(binding.sourceWorld).resolve("nexus"), box ? "box-zones" : "column-zones",
-            zone, "peer-world", "nexus");
+        var root = Path.of(binding.sourceWorld).resolve("nexus");
+        if (box) {
+            writable(root,"box-zones",zone);
+            if (data.has("boxVersion")) {
+                var version = data.get("boxVersion").getAsString();
+                if (!com.nobodiiiii.nexus.bridge.GameVersion.supports(version,
+                        com.nobodiiiii.nexus.bridge.GameVersion.Feature.NATIVE_BOX)) throw new IOException("无效原生目录版本");
+                writable(root,"owners",version,"peer-world","nexus");
+            } else writable(root,"owners");
+        } else writable(root,"column-zones",zone,"peer-world","nexus");
     }
 }

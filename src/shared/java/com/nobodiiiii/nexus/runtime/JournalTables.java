@@ -12,7 +12,7 @@ import java.util.zip.CRC32C;
 
 import static java.nio.file.StandardOpenOption.*;
 
-/** Transactional tables backed by a checksummed, forced append journal. */
+/** One shared in-memory authority per world. Only a native save or final close publishes its changes. */
 final class JournalTables implements AutoCloseable {
     static final int MAGIC = 0x4e584a31, MAX_RECORD = 128 * 1024 * 1024;
     private static final Map<Path, Database> OPEN = new HashMap<>();
@@ -21,10 +21,11 @@ final class JournalTables implements AutoCloseable {
     private final List<Change> changes = new ArrayList<>();
     private boolean inTransaction, writing;
     private long bulkStarted;
-    private AppendTiming timing;
+    private CommitTiming timing;
+    private boolean closed;
 
-    record AppendTiming(long queuedAt, long acquiredAt, long encodeAt, long appendAt, long forceAt, long durableAt) {}
-    enum FaultPoint { HALF_APPEND, BEFORE_FORCE, AFTER_FORCE }
+    record CommitTiming(long queuedAt, long acquiredAt, long validatedAt, long committedAt) {}
+    enum FaultPoint { BEFORE_COMMIT, AFTER_COMMIT, HALF_APPEND }
     @FunctionalInterface interface Fault { void hit(FaultPoint point) throws IOException; }
 
     JournalTables(Path file) { this(file, null); }
@@ -32,7 +33,14 @@ final class JournalTables implements AutoCloseable {
     JournalTables(Path file, WorldWriteLanes lanes) {
         this.lanes = lanes;
         synchronized (OPEN) {
-            database = OPEN.computeIfAbsent(file.toAbsolutePath().normalize(), Database::new);
+            var key = file.toAbsolutePath().normalize();
+            if (!OPEN.containsKey(key)) {
+                // A launcher may pass the same world via its Windows short path before its first commit.
+                try { key = key.getParent().toRealPath().resolve(key.getFileName()); }
+                catch (NoSuchFileException missing) { /* A new journal may create its parent later. */ }
+                catch (IOException failed) { throw new UncheckedIOException(failed); }
+            }
+            database = OPEN.computeIfAbsent(key, Database::new);
             database.references++;
         }
     }
@@ -110,6 +118,14 @@ final class JournalTables implements AutoCloseable {
     }
 
     private record Change(String table, boolean add, Object[] row) {
+        long upperBound() {
+            long bytes = 7L + 3L * table.length();
+            for (Object value : row)
+                bytes += value instanceof byte[] data ? 5L + data.length :
+                    value instanceof String text ? 5L + 3L * text.length() : 9;
+            return bytes;
+        }
+
         void write(DataOutputStream out) throws IOException {
             out.writeUTF(table);
             out.writeBoolean(add);
@@ -156,7 +172,11 @@ final class JournalTables implements AutoCloseable {
         volatile boolean loaded;
         int references;
         volatile int schema = 3;
-        long appendForces;
+        // JournalQuery replaces a row by identity. A removal cancels a pending addition
+        // of that same row, so repeated updates retain only the original and final rows.
+        final Map<Object[], Change> pending = new LinkedHashMap<>();
+        long commits, savedEnd, observedLength;
+        int savedSchema = 3;
         Fault fault;
 
         Database(Path file) { this.file = file; }
@@ -176,17 +196,16 @@ final class JournalTables implements AutoCloseable {
                 table.nextId = 0;
             }
             try {
-                if (Files.exists(file)) try (var channel = FileChannel.open(file, READ, WRITE)) {
-                    long length = channel.size();
+                if (Files.exists(file)) try (var channel = FileChannel.open(file, READ)) {
+                    observedLength = channel.size();
                     var header = ByteBuffer.allocate(12);
                     while (channel.position() < channel.size()) {
-                        long start = channel.position();
                         header.clear();
-                        if (!read(channel, header)) { channel.truncate(start); break; }
+                        if (!read(channel, header)) break;
                         header.flip();
                         int magic = header.getInt(), size = header.getInt(), checksum = header.getInt();
                         if (magic != MAGIC || size < 8 || size > MAX_RECORD) throw new IOException("Invalid world journal header");
-                        if (channel.size() - channel.position() < size) { channel.truncate(start); break; }
+                        if (channel.size() - channel.position() < size) break;
                         var body = ByteBuffer.allocate(size);
                         if (!read(channel, body) || checksum != checksum(body.array())) throw new IOException("World journal checksum differs");
                         try (var input = new DataInputStream(new ByteArrayInputStream(body.array()))) {
@@ -196,10 +215,10 @@ final class JournalTables implements AutoCloseable {
                             for (int i = 0; i < n; i++) apply(Change.read(input));
                             if (input.available() != 0) throw new IOException("Unexpected world journal data");
                         }
+                        savedEnd = channel.position();
                     }
-                    // A previous process or failed force may have left a valid record in the page cache.
-                    if (length != 0) channel.force(true);
                 }
+                savedSchema = schema;
                 loaded = true;
             } catch (IOException failure) {
                 throw new UncheckedIOException(failure);
@@ -220,46 +239,81 @@ final class JournalTables implements AutoCloseable {
             if (change.add) table.add(change.row);
         }
 
-        AppendTiming append(List<Change> changes, long queuedAt, long acquiredAt) {
+        void checkFault(FaultPoint point) {
+            if (fault != null) try { fault.hit(point); }
+            catch (IOException failure) { throw new UncheckedIOException(failure); }
+        }
+
+        CommitTiming commit(List<Change> changes, long queuedAt, long acquiredAt) {
             if (changes.isEmpty()) return null;
-            long encodeAt = System.nanoTime();
+            long validatedAt = System.nanoTime();
+            checkFault(FaultPoint.BEFORE_COMMIT);
+            for (var change : changes) {
+                if (!change.add && pending.remove(change.row) != null) continue;
+                pending.put(change.row, change);
+            }
+            commits++;
+            return new CommitTiming(queuedAt, acquiredAt, validatedAt, System.nanoTime());
+        }
+
+        /** Called under the database monitor, never while waiting for a remote server.
+         * Keep the previous prefix and every pending row on I/O failure, for the next save. */
+        synchronized void checkpoint() {
+            if (!loaded || pending.isEmpty() && schema == savedSchema && observedLength == savedEnd) return;
             try {
-                var bytes = new ByteArrayOutputStream();
-                try (var out = new DataOutputStream(bytes)) {
-                    out.writeInt(schema);
-                    out.writeInt(changes.size());
-                    for (Change change : changes) change.write(out);
-                }
-                byte[] body = bytes.toByteArray();
-                if (body.length > MAX_RECORD) throw new IOException("World transaction exceeds journal budget");
-                var header = ByteBuffer.allocate(12).putInt(MAGIC).putInt(body.length).putInt(checksum(body)).flip();
-                long appendAt = System.nanoTime();
+                long end;
                 try (var channel = FileChannel.open(file, CREATE, WRITE)) {
-                    channel.position(channel.size());
-                    while (header.hasRemaining()) channel.write(header);
-                    var data = ByteBuffer.wrap(body);
-                    if (fault != null) {
-                        data.limit(body.length / 2);
-                        while (data.hasRemaining()) channel.write(data);
-                        fault.hit(FaultPoint.HALF_APPEND);
-                        data.limit(body.length);
-                    }
-                    while (data.hasRemaining()) channel.write(data);
-                    long forceAt = System.nanoTime();
-                    appendForces++;
-                    if (fault != null) fault.hit(FaultPoint.BEFORE_FORCE);
-                    channel.force(true);
-                    long durableAt = System.nanoTime();
-                    if (fault != null) fault.hit(FaultPoint.AFTER_FORCE);
-                    return new AppendTiming(queuedAt, acquiredAt, encodeAt, appendAt, forceAt, durableAt);
-                } catch (IOException uncertain) {
-                    // Until reopening and forcing the verified prefix, neither the old nor the new grant can escape.
-                    loaded = false;
-                    throw uncertain;
+                    if (channel.size() != observedLength || channel.size() < savedEnd)
+                        throw new IOException("World journal changed outside the mounted authority");
+                    channel.truncate(savedEnd).position(savedEnd);
+                    try {
+                        var batch = new ArrayList<Change>();
+                        long size = 8;
+                        for (var change : pending.values()) {
+                            long bytes = change.upperBound();
+                            if (!batch.isEmpty() && size + bytes > (8L << 20)) {
+                                writeRecord(channel, batch);
+                                batch.clear();
+                                size = 8;
+                            }
+                            batch.add(change);
+                            size += bytes;
+                        }
+                        if (!batch.isEmpty() || schema != savedSchema) writeRecord(channel, batch);
+                        end = channel.position();
+                    } catch (IOException failure) {
+                        try { channel.truncate(savedEnd); }
+                        catch (IOException cleanup) { failure.addSuppressed(cleanup); }
+                        throw failure;
+                    } finally { observedLength = channel.size(); }
                 }
+                savedEnd = end;
+                savedSchema = schema;
+                pending.clear();
             } catch (IOException failure) {
                 throw new UncheckedIOException(failure);
             }
+        }
+
+        private void writeRecord(FileChannel channel, List<Change> batch) throws IOException {
+            var bytes = new ByteArrayOutputStream();
+            try (var out = new DataOutputStream(bytes)) {
+                out.writeInt(schema);
+                out.writeInt(batch.size());
+                for (Change change : batch) change.write(out);
+            }
+            if (bytes.size() > MAX_RECORD) throw new IOException("World row exceeds journal budget");
+            byte[] body = bytes.toByteArray();
+            var header = ByteBuffer.allocate(12).putInt(MAGIC).putInt(body.length).putInt(checksum(body)).flip();
+            while (header.hasRemaining()) channel.write(header);
+            var data = ByteBuffer.wrap(body);
+            if (fault != null) {
+                data.limit(body.length / 2);
+                while (data.hasRemaining()) channel.write(data);
+                fault.hit(FaultPoint.HALF_APPEND);
+                data.limit(body.length);
+            }
+            while (data.hasRemaining()) channel.write(data);
         }
 
         private static int checksum(byte[] data) {
@@ -321,10 +375,10 @@ final class JournalTables implements AutoCloseable {
                 timing = null;
                 bulkStarted = bulk ? System.nanoTime() : 0;
                 int schema = database.schema;
+                T result;
                 try {
-                    T result = body.get();
-                    timing = database.append(changes, queuedAt, acquiredAt);
-                    return result;
+                    result = body.get();
+                    timing = database.commit(changes, queuedAt, acquiredAt);
                 } catch (RuntimeException | Error failed) {
                     database.schema = schema;
                     for (int i = changes.size() - 1; i >= 0; i--) {
@@ -339,6 +393,9 @@ final class JournalTables implements AutoCloseable {
                     inTransaction = writing = false;
                     bulkStarted = 0;
                 }
+                // A lost acknowledgement must not roll back a committed decision.
+                if (timing != null) database.checkFault(FaultPoint.AFTER_COMMIT);
+                return result;
             }
         };
         // Scoped terrain reads must also queue or they can pass a player transaction waiting for the same monitor.
@@ -346,7 +403,8 @@ final class JournalTables implements AutoCloseable {
     }
 
     WorldWriteLanes.Metrics writeMetrics() { return lanes == null ? null : lanes.metrics(); }
-    AppendTiming appendTiming() { return timing; }
+    CommitTiming commitTiming() { return timing; }
+    void checkpoint() { database.checkpoint(); }
 
     boolean bulkBudgetUsed() {
         return bulkStarted != 0 && System.nanoTime() - bulkStarted >= WorldWriteLanes.BULK_TARGET_NANOS;
@@ -354,7 +412,13 @@ final class JournalTables implements AutoCloseable {
 
     @Override public void close() {
         synchronized (OPEN) {
-            if (--database.references == 0) OPEN.remove(database.file, database);
+            if (closed) return;
+            closed = true;
+            if (--database.references == 0) {
+                // If close fails, a reopen in this process retains the unsaved decision.
+                database.checkpoint();
+                OPEN.remove(database.file, database);
+            }
         }
     }
 }

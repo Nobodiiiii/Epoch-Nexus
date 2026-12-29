@@ -170,7 +170,7 @@ public final class ItemMetadata {
             if (tag.has("SkullOwner")) owner(tag, old);
             banner(tag, id, old, false);
             if (tag.has("AttributeModifiers")) modifiers(tag, target, old, attributeRegistered);
-            if (tag.has("Trim") && !"1.20.1".equals(target)
+            if (tag.has("Trim") && !GameVersion.supports(target, GameVersion.Feature.ARMOR_TRIMS)
                     || old && (tag.has("Charged") || tag.has("ChargedProjectiles")
                         || tag.has("BucketVariantTag") || tag.has("BucketEntityTag")))
                 throw unsupported("Item metadata requires a newer version");

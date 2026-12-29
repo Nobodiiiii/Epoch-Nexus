@@ -37,7 +37,16 @@ public final class ZoneHandoffControl {
 
     /** Handoff tasks are never entered by the native event loop's general-purpose task pump. */
     public static final class SafePoint<S> {
-        private record Pending<S>(S owner, Runnable action) {}
+        /** Native packets own buffers which must also be released when their server shuts down. */
+        public interface Cancellable extends Runnable { void discard(); }
+        private record Pending<S>(S owner, Runnable action) {
+            void discard() { if (action instanceof Cancellable task) task.discard(); }
+            boolean discardFor(S match) {
+                if (owner != match) return false;
+                discard();
+                return true;
+            }
+        }
         private final ArrayBlockingQueue<Pending<S>> handoffs = new ArrayBlockingQueue<>(QUEUE_SIZE);
         private final ArrayBlockingQueue<Pending<S>> pending = new ArrayBlockingQueue<>(QUEUE_SIZE);
         private final ThreadLocal<Boolean> draining = new ThreadLocal<>();
@@ -48,6 +57,11 @@ public final class ZoneHandoffControl {
 
         public boolean enqueueHandoff(S owner, Thread thread, Runnable action) {
             return enqueue(handoffs, owner, thread, action);
+        }
+
+        public boolean hasPending(S owner) {
+            for (var task : pending) if (task.owner == owner) return true;
+            return false;
         }
 
         private boolean enqueue(ArrayBlockingQueue<Pending<S>> queue, S owner, Thread thread, Runnable action) {
@@ -75,6 +89,7 @@ public final class ZoneHandoffControl {
                     if (task == null) task = pending.poll();
                     if (task == null) return;
                     if (task.owner == owner && running.getAsBoolean()) task.action.run();
+                    else task.discard();
                     if (System.nanoTime() - budgetStart >= 2_000_000) return;
                 }
             } finally {
@@ -82,9 +97,33 @@ public final class ZoneHandoffControl {
             }
         }
 
+        /** LaunchWrapper servers sleep between ticks. Waking for an input must
+         * not advance the simulation clock, even on a spurious unpark. */
+        public void waitBetweenTicks(S owner, Thread thread, BooleanSupplier running, long millis)
+                throws InterruptedException {
+            waitBetweenTicks(owner,thread,running,millis,null);
+        }
+
+        public void waitBetweenTicks(S owner,Thread thread,BooleanSupplier running,long millis,Runnable capabilities)
+                throws InterruptedException {
+            if (thread != Thread.currentThread() || millis <= 0 || draining.get() != null) {
+                Thread.sleep(millis);
+                return;
+            }
+            long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(millis);
+            while (true) {
+                if (Thread.interrupted()) throw new InterruptedException();
+                if (capabilities!=null) capabilities.run();
+                long left = deadline - System.nanoTime();
+                if (left <= 0) return;
+                if (pending.isEmpty() && handoffs.isEmpty()) LockSupport.parkNanos(this, left);
+                else drain(owner, thread, running);
+            }
+        }
+
         public void discard(S owner) {
-            handoffs.removeIf(task -> task.owner == owner);
-            pending.removeIf(task -> task.owner == owner);
+            handoffs.removeIf(task -> task.discardFor(owner));
+            pending.removeIf(task -> task.discardFor(owner));
         }
     }
 
@@ -93,18 +132,23 @@ public final class ZoneHandoffControl {
         private final DataInputStream input;
         private final DataOutputStream output;
         private final ArrayBlockingQueue<Message> handoffs = new ArrayBlockingQueue<>(QUEUE_SIZE);
-        private final ArrayBlockingQueue<Message> pending = new ArrayBlockingQueue<>(QUEUE_SIZE);
+        // Leave room for a screen fault/close and a loan return behind its
+        // ordered inputs. Never let a closure jump ahead of admitted clicks.
+        private final ArrayBlockingQueue<Message> pending = new ArrayBlockingQueue<>(QUEUE_SIZE + 2);
         private final Semaphore writable = new Semaphore(0);
         private final Thread writer;
+        private final BooleanSupplier hubLease;
+        private volatile boolean closed;
 
-        Link(Socket socket, DataInputStream input, DataOutputStream output) {
+        Link(Socket socket, DataInputStream input, DataOutputStream output, BooleanSupplier hubLease) {
             this.socket = socket;
+            this.hubLease = hubLease;
             this.input = input;
             this.output = output;
             writer = daemon(this::write, "Epoch Nexus handoff control writer");
         }
 
-        public boolean open() { return !socket.isClosed(); }
+        public boolean open() { return !closed && (hubLease==null || hubLease.getAsBoolean()); }
 
         public boolean send(Message message) {
             if (!open()) return false;
@@ -112,6 +156,7 @@ public final class ZoneHandoffControl {
                 case WARM, MOTION, COMMAND, REPLY -> handoffs;
                 default -> pending;
             };
+            if (message.type() == Type.UI_INPUT && queue.remainingCapacity() <= 2) return false;
             if (!queue.offer(message)) return false;
             writable.release();
             return true;
@@ -144,15 +189,20 @@ public final class ZoneHandoffControl {
             try {
                 while (open()) {
                     writable.acquire();
-                    Message message = handoffs.poll();
-                    if (message == null) message = pending.poll();
-                    if (message == null) continue;
-                    byte[] bytes = encode(object("type", message.type.name(), "crossing", message.crossing.toString(),
-                        "request", message.request.toString(), "body", message.body));
-                    if (bytes.length > MESSAGE_BYTES) throw new IOException("Handoff message exceeds byte budget");
-                    output.writeInt(bytes.length);
-                    output.write(bytes);
-                    output.flush();
+                    // Drain only already-queued inputs. Never wait to form a batch
+                    // or delay a priority handoff behind later interaction messages.
+                    for (int more=writable.drainPermits(); more>=0; more--) {
+                        Message message = handoffs.poll();
+                        boolean priority=message!=null;
+                        if (!priority) message = pending.poll();
+                        if (message==null) throw new IOException("Missing queued handoff message");
+                        byte[] bytes = encode(object("type", message.type.name(), "crossing", message.crossing.toString(),
+                            "request", message.request.toString(), "body", message.body));
+                        if (bytes.length > MESSAGE_BYTES) throw new IOException("Handoff message exceeds byte budget");
+                        output.writeInt(bytes.length);
+                        output.write(bytes);
+                        if (priority || more==0) output.flush();
+                    }
                 }
             } catch (IOException | InterruptedException | RuntimeException closed) {
                 close();
@@ -160,6 +210,7 @@ public final class ZoneHandoffControl {
         }
 
         @Override public void close() {
+            closed=true;
             try { socket.close(); } catch (IOException ignored) {}
             writer.interrupt();
         }

@@ -3,7 +3,10 @@ package com.nobodiiiii.nexus.bridge;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import com.google.gson.stream.JsonReader;
+import com.google.gson.stream.JsonToken;
 import java.io.IOException;
+import java.io.StringReader;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -80,6 +83,7 @@ public final class ScoreboardWorldData {
             return new Projection(new Board().encode(), witness.toString());
         }
         boolean numeric = NUMERIC.equals(target), plain = legacy(target);
+        boolean formats = GameVersion.supports(target, GameVersion.Feature.SCORE_FORMATS);
         for (Map.Entry<String, SnbtFields> objective : board.objectives.entrySet()) {
             SnbtFields live = objective.getValue(), saved = identity(live, false);
             String criterion = string(live, CRITERION);
@@ -92,7 +96,12 @@ public final class ScoreboardWorldData {
             caption(live, saved, DISPLAY, target, 32, objective.getKey());
             if (numeric) hide(live, saved, RENDER);
             else if (!live.has(RENDER)) live.put(RENDER, "integer");
-            if (saved.has(CRITERION) || saved.has(RENDER)) rememberObjective(live, saved);
+            if (!formats) {
+                hide(live, saved, "format");
+                hide(live, saved, "display_auto_update");
+            }
+            if (saved.has(CRITERION) || saved.has(RENDER) || saved.has("format") || saved.has("display_auto_update"))
+                rememberObjective(live, saved);
             if (saved.keys().size() > 1) residual.objectives.put(objective.getKey(), saved);
         }
         for (Map.Entry<String, SnbtFields> team : board.teams.entrySet()) {
@@ -109,15 +118,24 @@ public final class ScoreboardWorldData {
             }
             if (saved.keys().size() > 1) residual.teams.put(team.getKey(), saved);
         }
-        if (numeric) {
+        if (!formats) {
             for (Map.Entry<String, SnbtFields> score : board.scores.entrySet()) {
                 SnbtFields live = score.getValue();
-                if (!live.has("Locked")) continue;
+                if (!(numeric && live.has("Locked")) && !live.has("format") && !live.has("display")) continue;
                 SnbtFields saved = identity(live, true);
-                hide(live, saved, "Locked");
+                if (numeric) hide(live, saved, "Locked");
+                hide(live, saved, "format");
+                hide(live, saved, "display");
+                if (saved.has("format") || saved.has("display")) {
+                    String name = live.get("Objective");
+                    SnbtFields objective = board.objectives.get(name);
+                    rememberObjective(objective, residual.objectives.computeIfAbsent(name, key -> identity(objective, false)));
+                }
                 saved.raw("points", live.raw("Score"));
                 residual.scores.put(score.getKey(), saved);
             }
+        }
+        if (numeric) {
             for (String slot : new ArrayList<>(board.slots.keys())) if (slotIndex(slot) > 2) {
                 String objective = board.slots.get(slot);
                 SnbtFields live = board.objectives.get(objective);
@@ -149,6 +167,8 @@ public final class ScoreboardWorldData {
                 witnessedObjectives.add(objective.getKey());
                 restore(live, before, saved, CRITERION, plain);
                 restore(live, before, saved, RENDER, plain);
+                restore(live, before, saved, "format", plain);
+                restore(live, before, saved, "display_auto_update", plain);
             }
         }
         for (Map.Entry<String, SnbtFields> team : nativeBoard.teams.entrySet()) {
@@ -161,7 +181,13 @@ public final class ScoreboardWorldData {
         }
         for (Map.Entry<String, SnbtFields> score : nativeBoard.scores.entrySet()) {
             SnbtFields live = score.getValue(), saved = residual.scores.get(score.getKey());
-            if (saved != null && same(live, "Score", saved, "points", false)) restore(live, live, saved, "Locked", plain);
+            if (saved != null && same(live, "Score", saved, "points", false)) {
+                restore(live, live, saved, "Locked", plain);
+                if (witnessedObjectives.contains(live.get("Objective"))) {
+                    restore(live, live, saved, "format", plain);
+                    restore(live, live, saved, "display", plain);
+                }
+            }
         }
         for (String slot : residual.slots.keys()) if (!nativeBoard.slots.has(slot)
                 && witnessedObjectives.contains(residual.slots.get(slot)))
@@ -209,7 +235,7 @@ public final class ScoreboardWorldData {
         String component = string(live, field);
         JsonElement authored = component(component);
         boolean plain = legacy(target);
-        if (!plain && (TRAILS.equals(target) || !extendedCaption(authored))) return;
+        if (!plain && (TRAILS.equals(target) || GameVersion.find(target) == GameVersion.TRIALS || !extendedCaption(authored))) return;
         String simple = ItemMetadata.plain(component);
         String literal = simple == null ? visible(authored) : simple;
         if (literal.isEmpty() && simple == null) literal = fallback;
@@ -236,14 +262,42 @@ public final class ScoreboardWorldData {
     }
 
     private static JsonElement component(String json) throws IOException {
-        // Bound recursive parsing before calling the JSON implementation bundled with old Forge.
-        SnbtFields.parse("{text:" + json + "}");
-        try {
+        if (json.length()>16*1024*1024) throw new IOException("Scoreboard text too large");
+        // Older Gson requires a container around top-level strings. Inspect
+        // the JSON tokens before its recursive parser, including JSON escapes.
+        try (JsonReader reader = new JsonReader(new StringReader("[" + json + "]"))) {
+            reader.beginArray();
+            checkDepth(reader,0);
+            reader.endArray();
+            if (reader.peek()!=JsonToken.END_DOCUMENT) throw new IOException("Trailing scoreboard text");
             JsonElement value = new JsonParser().parse(json);
             if (value == null || value.isJsonNull()) throw new IOException("Missing scoreboard text component");
             return value;
         } catch (RuntimeException malformed) {
             throw new IOException("Invalid scoreboard text component", malformed);
+        }
+    }
+
+    private static void checkDepth(JsonReader reader,int depth) throws IOException {
+        if (depth>128) throw new IOException("Scoreboard text nesting too deep");
+        switch (reader.peek()) {
+            case BEGIN_ARRAY:
+                reader.beginArray();
+                while (reader.hasNext()) checkDepth(reader,depth+1);
+                reader.endArray();
+                break;
+            case BEGIN_OBJECT:
+                reader.beginObject();
+                while (reader.hasNext()) {
+                    reader.nextName();
+                    checkDepth(reader,depth+1);
+                }
+                reader.endObject();
+                break;
+            case STRING: case NUMBER: case BOOLEAN: case NULL:
+                reader.skipValue();
+                break;
+            default: throw new IOException("Missing scoreboard text value");
         }
     }
 

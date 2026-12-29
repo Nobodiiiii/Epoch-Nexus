@@ -9,6 +9,7 @@ import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.util.ServiceLoader;
 
 /** A running adapter owns byte zero of its original profile's lock for the JVM lifetime. */
 public final class InstanceLock implements AutoCloseable {
@@ -24,8 +25,23 @@ public final class InstanceLock implements AutoCloseable {
 
     public String id() { return identity.id; }
 
+    /** Packaged clients may supply an optional native transport. Load it only
+     * after this process owns the profile, including clients without a renderer. */
+    public interface NativeBinding { void initialize(Path game); }
+
     public static InstanceLock acquire(Path game, String version) throws IOException {
-        return acquire(game, version, InstanceIdentity.registryDirectory());
+        var acquired = acquire(game, version, InstanceIdentity.registryDirectory());
+        try {
+            for (var binding : ServiceLoader.load(NativeBinding.class, InstanceLock.class.getClassLoader()))
+                binding.initialize(game);
+            return acquired;
+        } catch (java.util.ServiceConfigurationError unavailable) {
+            NexusLog.WARNING.log("无法发现可选的原生传输绑定 " + unavailable);
+            return acquired;
+        } catch (RuntimeException | Error failed) {
+            acquired.close();
+            throw failed;
+        }
     }
 
     static InstanceLock acquire(Path game, String version, Path registry) throws IOException {
@@ -38,10 +54,9 @@ public final class InstanceLock implements AutoCloseable {
         try {
             FileLock lock = tryLock(channel);
             if (lock == null) throw new IOException("Epoch Nexus instance is already running: " + game);
-            ByteBuffer pid = ByteBuffer.allocate(Long.BYTES).putLong(ProcessHandle.current().pid()).flip();
+            ByteBuffer pid = ByteBuffer.allocate(Long.BYTES).putLong(com.nobodiiiii.nexus.runtime.ProcessAccess.pid()).flip();
             channel.position(1);
             while (pid.hasRemaining()) channel.write(pid);
-            channel.force(false);
             return new InstanceLock(channel, lock, InstanceIdentity.acquire(game, version, registry));
         } catch (IOException | RuntimeException failure) {
             channel.close();

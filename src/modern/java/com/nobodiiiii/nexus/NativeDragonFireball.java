@@ -92,9 +92,7 @@ public final class NativeDragonFireball {
         AbstractHurtingProjectile fireball = (AbstractHurtingProjectile) entity;
         ListTag power = expected.getList("power", Tag.TAG_DOUBLE);
         if (!power.equals(observed.get("power"))
-                || Double.compare(fireball.xPower, power.getDouble(0)) != 0
-                || Double.compare(fireball.yPower, power.getDouble(1)) != 0
-                || Double.compare(fireball.zPower, power.getDouble(2)) != 0
+                || !ModernPlatform.power(fireball, power)
                 || !Objects.equals(expected.get("Owner"), observed.get("Owner"))
                 || expected.getBoolean("LeftOwner") != observed.getBoolean("LeftOwner")
                 || expected.getBoolean("HasBeenShot") != observed.getBoolean("HasBeenShot"))

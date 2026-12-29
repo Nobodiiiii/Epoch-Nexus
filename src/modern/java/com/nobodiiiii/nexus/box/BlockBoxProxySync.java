@@ -1,181 +1,179 @@
 package com.nobodiiiii.nexus.box;
 
+import com.nobodiiiii.nexus.ModernTerrain;
 import com.nobodiiiii.nexus.Nexus;
 import com.nobodiiiii.nexus.zone.ZoneBounds;
+import com.nobodiiiii.nexus.zone.ZoneSpatialIndex.Section;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
-import net.minecraft.world.level.chunk.LevelChunk;
 
-import java.util.ArrayList;
-import java.util.HashMap;
-import java.util.LinkedHashSet;
-import java.util.List;
-import java.util.Map;
-import java.util.Set;
-
-/** A server-thread producer and consumer. Transport owns acknowledgement and retries. */
-public final class BlockBoxProxySync {
+/** Foreign shapes are ephemeral read views. Only the owner stores a block in a chunk. */
+public final class BlockBoxProxySync implements ProxySections.Access {
     private static final int FLAGS = Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE | Block.UPDATE_SUPPRESS_DROPS;
     private final BlockBoxWorldStore.Session session;
-    private final ZoneBounds bounds;
-    private final Set<BlockPos> changed = new LinkedHashSet<>();
-    private final Map<BlockPos, Integer> sent = new HashMap<>();
-    private final Scan authority, projection;
-    private int scan, dormancyScan;
-    private boolean dormant = true;
+    public final TargetItem.Decoder<net.minecraft.world.item.ItemStack> pickedItems=new TargetItem.Decoder<>();
+    private ZoneBounds bounds;
+    private final ProxySections sections;
+    // A hit can precede delivery of the native client chunk. Publish only
+    // immutable state for that interval, never a server tile or chunk.
+    private record Material(java.util.UUID space,BlockState state) {}
+    private final java.util.Map<Long,Material> materials=new java.util.concurrent.ConcurrentHashMap<>();
+    private final BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
+    private volatile boolean dormant;
+    private int storageReads;
 
-    BlockBoxProxySync(BlockBoxWorldStore.Session session) {
+    BlockBoxProxySync(BlockBoxWorldStore.Session session, BlockBoxProxySync previous) {
         this.session = session;
-        this.bounds = session.manifest().bounds();
-        authority = scan(session.special() ? 0 : 1);
-        projection = scan(session.special() ? 1 : 0);
-        dormancyScan = projection.size;
+        bounds = session.manifest().bounds();
+        sections = new ProxySections(session.sharedIndex(bounds), session.special(), previous == null ? null : previous.sections);
+        dormant = previous == null || previous.dormant;
+    }
+
+    ProxySections sections() { return sections; }
+
+    void relayout(BlockBoxManifest next, BoxExchange exchange) {
+        exchange.relayout(next, session.sharedIndex(next.bounds()));
+        bounds = next.bounds();
     }
 
     void changed(BlockPos pos) {
-        if (session.owns(pos) && (session.special() || bounds.isBoundaryBlock(pos.getX(), pos.getY(), pos.getZ())))
-            changed.add(pos.immutable());
+        if (!materials.isEmpty()) materials.remove(pos.asLong());
+        int x = pos.getX(), y = pos.getY(), z = pos.getZ();
+        if (x < bounds.minX - 2 || x > bounds.maxX + 1 || z < bounds.minZ - 2 || z > bounds.maxZ + 1
+            || y < bounds.minY - 2 || y > bounds.maxY + 1) return;
+        sections.changed(x, y, z);
+        // Neighbour-dependent collision shapes and lighting must be resampled too.
+        sections.changed(x - 1, y, z);
+        sections.changed(x + 1, y, z);
+        sections.changed(x, y - 1, z);
+        sections.changed(x, y + 1, z);
+        sections.changed(x, y, z - 1);
+        sections.changed(x, y, z + 1);
     }
 
-    void rescan() {
-        sent.clear();
-        scan = 0;
+    @Override public boolean loaded(Section key) {
+        return session.level().getChunkSource().getChunkNow(key.x(), key.z()) != null;
     }
 
-    boolean snapshotComplete() { return scan == authority.size && changed.isEmpty(); }
+    /** Storage checks must never mistake the read view for a resident block. */
+    BlockState stored(BlockPos pos) {
+        storageReads++;
+        try { return ModernTerrain.storedBlock(session.level(), pos); }
+        finally { storageReads--; }
+    }
 
-    private Scan scan(int pad) {
-        var level = session.level();
-        var spans = new ArrayList<Span>();
-        int size = 0;
-        for (var b : bounds.parts()) {
-            int minY = Math.max(level.getMinBuildHeight(), b.minY - pad);
-            int width = b.maxX - b.minX + 2 * pad, depth = b.maxZ - b.minZ + 2 * pad;
-            int count = width * depth * (Math.min(level.getMaxBuildHeight(), b.maxY + pad) - minY);
-            spans.add(new Span(b.minX - pad, minY, b.minZ - pad, width, depth, count));
-            size = Math.addExact(size, count);
+    public BlockState view(BlockPos pos) {
+        if (storageReads != 0 || session.projection.writing() || session.archived()) return null;
+        int support = session.singleBlocks().support(pos);
+        if (support != 0) return shape(support, false);
+        return clientView(pos);
+    }
+
+    public BlockState clientView(BlockPos pos) {
+        if (!materials.isEmpty() && session.materialColumn(pos.getX()>>4,pos.getZ()>>4)!=null) {
+            Long key=pos.asLong();
+            var material=materials.get(key);
+            if (material!=null && material.space.equals(session.manifest().spaces().get(key))
+                    && session.owns(pos)) return material.state;
         }
-        return new Scan(spans, size);
+        return shape(sections.cached(pos.getX(), pos.getY(), pos.getZ()), dormant);
     }
 
-    private record Scan(List<Span> spans, int size) {
-        BlockPos pos(int index) {
-            for (var span : spans) {
-                if (index < span.size) return span.pos(index);
-                index -= span.size;
+    void publishMaterial(BlockPos pos,BlockState state) {
+        long key=pos.asLong();
+        var id=session.manifest().spaces().get(key);
+        if (id==null || !session.owns(pos)) return;
+        var previous=materials.get(key);
+        if (previous==null || previous.state!=state || !previous.space.equals(id))
+            materials.put(key,new Material(id,state));
+    }
+
+    BlockState shape(int packed, boolean asleep) {
+        if (packed == 0) return null;
+        // Ports live in VirtualPorts. The shape must never invite vanilla to
+        // create a block entity in this chunk, including on an immediate lookup.
+        return Nexus.ZONE_PROXY.get().projection(ProxyBlockFlags.unpack(packed), false, asleep);
+    }
+
+    @Override public int read(boolean authoritative, int x, int y, int z) {
+        var pos = cursor.set(x, y, z);
+        var state = stored(pos);
+        if (authoritative) return ProxyFlagsExtractor.extract(session.level(), pos, bounds, state).pack();
+        if (state.isAir()) return sections.cached(x,y,z);
+        if (!(state.getBlock() instanceof ZoneProxyBlock))
+            throw new IllegalStateException("异侧已有原生方块，须先完成搬迁");
+        var port = buffer(pos);
+        return ZoneProxyBlock.flags(state, port == null ? 0 : port.capabilityMask()).pack();
+    }
+
+    private ZoneProxyBlockEntity buffer(BlockPos pos) {
+        if (session.level().getBlockEntity(pos) instanceof ZoneProxyBlockEntity proxy) return proxy;
+        return session.ports().holds(pos.asLong()) ? session.ports().lookup(pos.asLong()) : null;
+    }
+
+    @Override public boolean canInstall(int x, int y, int z, int packed) {
+        var pos = cursor.set(x, y, z);
+        if (session.owns(pos) || packed >>> 9 != 0 && !bounds.isBoundaryBlock(x, y, z))
+            throw new IllegalArgumentException("远端形状不属于当前边界");
+        var state = stored(pos);
+        if (!state.isAir() && !(state.getBlock() instanceof ZoneProxyBlock))
+            throw new IllegalStateException("异侧已有原生方块，须先完成搬迁");
+        if ((sections.cached(x,y,z) >>> 9) == 0) return true;
+        var port = buffer(pos);
+        return port == null || !port.wouldDiscard(packed >>> 9);
+    }
+
+    @Override public int retain(int x, int y, int z, int packed) {
+        var proxy = buffer(cursor.set(x, y, z));
+        if (proxy == null || !proxy.wouldDiscard(packed >>> 9))
+            throw new IllegalStateException("转运缓存状态已变化");
+        return retainedShape(ProxyBlockFlags.unpack(packed), proxy.capabilityMask()).pack();
+    }
+
+    static ProxyBlockFlags retainedShape(ProxyBlockFlags desired, int mask) {
+        // An air projection has neither a collision nor an outline. Pure liquid tags
+        // cannot carry a capability mask, so preserve just their light and empty shape.
+        var fluid = desired.fluid() == ProxyBlockFlags.Fluid.WATERLOGGED
+            ? ProxyBlockFlags.Fluid.WATERLOGGED : ProxyBlockFlags.Fluid.NONE;
+        return new ProxyBlockFlags(ProxyBlockFlags.Presence.PROXY, desired.collisionShape(),
+            desired.opaque(), desired.lightLevel(), mask, fluid, 0);
+    }
+
+    /** ProxySections publishes the value after this notification. No block is placed. */
+    @Override public void install(int x, int y, int z, int packed) {
+        int previous = sections.cached(x,y,z);
+        if ((previous >>> 9) == (packed >>> 9)) return;
+        var pos = new BlockPos(x,y,z);
+        if ((previous >>> 9) != 0) {
+            if (stored(pos).getBlock() instanceof ZoneProxyBlock) {
+                session.writeProjection(pos, () -> session.level().removeBlockEntity(pos));
+                clear(pos);
             }
-            throw new IndexOutOfBoundsException(index);
+            session.ports().retire(pos.asLong());
         }
+        session.capabilityChanged(pos);
     }
 
-    private record Span(int x, int y, int z, int width, int depth, int size) {
-        BlockPos pos(int index) {
-            return new BlockPos(x + index % width, y + index / (width * depth), z + index / width % depth);
-        }
+    void seed(BlockPos pos, ProxyBlockFlags flags) {
+        int x = pos.getX(), y = pos.getY(), z = pos.getZ();
+        install(x,y,z,flags.pack());
+        sections.seeded(x,y,z,flags.pack());
     }
 
-    /** The main side exports only the one-block exterior collar. The special side exports the whole interior. */
-    ProxyDeltaBatch collect(long sequence, int budget) {
-        var level = session.level();
-        int scanEnd = Math.min(authority.size, scan + budget);
-        for (; scan < scanEnd; scan++) {
-            var pos = authority.pos(scan);
-            if (pos.getX() < -30_000_000 || pos.getX() >= 30_000_000 || pos.getZ() < -30_000_000 || pos.getZ() >= 30_000_000) continue;
-            if (level.hasChunkAt(pos)) changed(pos);
-        }
-        var out = new ArrayList<ProxyDeltaBatch.Change>();
-        var cursor = changed.iterator();
-        for (int n = 0; cursor.hasNext() && n < budget; n++) {
-            var pos = cursor.next();
-            cursor.remove();
-            if (!level.hasChunkAt(pos) || !session.owns(pos)) continue;
-            var flags = ProxyFlagsExtractor.extract(level, pos, bounds);
-            int packed = flags.pack();
-            Integer earlier = sent.put(pos, packed);
-            if (earlier == null || earlier != packed) out.add(new ProxyDeltaBatch.Change(pos.getX(), pos.getY(), pos.getZ(), packed));
-        }
-        var manifest = session.manifest();
-        return out.isEmpty() ? null : new ProxyDeltaBatch(manifest.zoneId(), manifest.geometryRevision(), manifest.scopeEpoch(), sequence, out);
+    /** Only after a confirmed transfer may the source relinquish its native value. */
+    void retire(BlockPos pos, ProxyBlockFlags flags) {
+        if (!stored(pos).isAir()) clear(pos);
+        seed(pos,flags);
     }
 
-    /** Returns false for an unloaded chunk or a proxy whose receipts still require retention. */
-    public boolean apply(ProxyDeltaBatch batch) {
-        session.requireThread();
-        batch.validateFor(session.manifest());
-        var level = session.level();
-        List<Install> installs = new ArrayList<>(batch.changes().size());
-        for (var entry : batch.changes()) {
-            var pos = new BlockPos(entry.x(), entry.y(), entry.z());
-            if (session.owns(pos)) throw new IllegalArgumentException("占位更新试图覆盖本端权威格");
-            if (!level.hasChunkAt(pos)) return false;
-            var previous = level.getBlockState(pos);
-            if (!previous.isAir() && !(previous.getBlock() instanceof ZoneProxyBlock))
-                throw new IllegalStateException("异侧已有原生方块，须先完成搬迁");
-            var flags = entry.flags();
-            if (cannotDiscard(level, pos, flags)) return false;
-            installs.add(new Install(pos, flags));
-        }
-        for (var install : installs) install(install.pos, install.flags);
-        return true;
-    }
-
-    private record Install(BlockPos pos, ProxyBlockFlags flags) {}
-
-    private static boolean cannotDiscard(ServerLevel level, BlockPos pos, ProxyBlockFlags flags) {
-        return level.getBlockEntity(pos) instanceof ZoneProxyBlockEntity proxy && proxy.wouldDiscard(flags.capabilityMask());
-    }
-
-    void install(BlockPos pos, ProxyBlockFlags flags) {
-        boolean air = flags.presence() == ProxyBlockFlags.Presence.AIR;
-        BlockState state = air ? Blocks.AIR.defaultBlockState() : Nexus.ZONE_PROXY.get().projection(flags,
-            bounds.isBoundaryBlock(pos.getX(), pos.getY(), pos.getZ()), dormant);
-        var level = session.level();
-        if (cannotDiscard(level, pos, flags)) throw new IllegalStateException("占位缓存尚有资源或转运回执");
-        if (air || !state.getValue(ZoneProxyBlock.HAS_CAP)) {
-            if (level.getBlockEntity(pos) instanceof ZoneProxyBlockEntity) level.removeBlockEntity(pos);
-        }
-        replace(pos, state);
-        if (!air && state.getValue(ZoneProxyBlock.HAS_CAP)) {
-            if (!(level.getBlockEntity(pos) instanceof ZoneProxyBlockEntity proxy))
-                throw new IllegalStateException("未创建贴界代理方块实体");
-            proxy.bind(session.instance(), flags.capabilityMask());
-            session.capabilityChanged(pos);
-        }
-    }
-
-    private void replace(BlockPos pos, BlockState state) {
-        if (session.level().getBlockState(pos) == state) return;
+    private void clear(BlockPos pos) {
         session.writeProjection(pos, () -> {
-            if (!session.level().setBlock(pos, state, FLAGS))
-                throw new IllegalStateException("无法安装占位块 " + pos);
+            if (!session.level().setBlock(pos, Blocks.AIR.defaultBlockState(), FLAGS) || !stored(pos).isAir())
+                throw new IllegalStateException("无法释放原生方块 " + pos);
         });
-    }
-
-    void chunkLoaded(LevelChunk chunk) {
-        for (var part : bounds.parts()) chunkLoaded(chunk, part);
-    }
-
-    private void chunkLoaded(LevelChunk chunk, ZoneBounds bounds) {
-        var column = chunk.getPos();
-        int minX = Math.max(bounds.minX - 1, column.getMinBlockX()), maxX = Math.min(bounds.maxX + 1, column.getMaxBlockX() + 1);
-        int minZ = Math.max(bounds.minZ - 1, column.getMinBlockZ()), maxZ = Math.min(bounds.maxZ + 1, column.getMaxBlockZ() + 1);
-        int minY = Math.max(bounds.minY - 1, session.level().getMinBuildHeight());
-        int maxY = Math.min(bounds.maxY + 1, session.level().getMaxBuildHeight());
-        var cursor = new BlockPos.MutableBlockPos();
-        for (int z = minZ; z < maxZ; z++) for (int x = minX; x < maxX; x++) for (int y = minY; y < maxY; y++) {
-            cursor.set(x, y, z);
-            if (session.owns(cursor)) changed(cursor);
-            else {
-                var state = chunk.getBlockState(cursor);
-                if (state.getBlock() instanceof ZoneProxyBlock) {
-                    if (state.getValue(ZoneProxyBlock.HAS_CAP)) session.capabilityChanged(cursor);
-                    if (state.getValue(ZoneProxyBlock.DORMANT) != dormant) replace(cursor, state.setValue(ZoneProxyBlock.DORMANT, dormant));
-                }
-            }
-        }
     }
 
     public static void setDormant(ServerLevel level, ZoneBounds bounds, boolean dormant) {
@@ -186,22 +184,6 @@ public final class BlockBoxProxySync {
 
     void setDormant(boolean dormant) {
         session.requireThread();
-        if (this.dormant == dormant) return;
         this.dormant = dormant;
-        dormancyScan = 0;
-    }
-
-    void tickDormancy(int budget) {
-        var level = session.level();
-        int end = Math.min(projection.size, dormancyScan + budget);
-        for (; dormancyScan < end; dormancyScan++) {
-            var pos = projection.pos(dormancyScan);
-            if (!level.hasChunkAt(pos) || session.owns(pos)) continue;
-            var state = level.getBlockState(pos);
-            if (state.getBlock() instanceof ZoneProxyBlock) {
-                replace(pos, state.setValue(ZoneProxyBlock.DORMANT, dormant));
-                if (!dormant && state.getValue(ZoneProxyBlock.HAS_CAP)) session.capabilityChanged(pos);
-            }
-        }
     }
 }

@@ -5,7 +5,8 @@ import java.util.Objects;
 /** Describes the viewport and the ordered pixel planes for a half-open crop. */
 public final class FrameLayout {
     public static final int MAX_DIMENSION = 8192, MAX_PLANES = 4;
-    public static final int MAX_FRAME_BYTES = 102 * 1024 * 1024;
+    // Four planes at the same pixel limit as the previous 102 MiB, three-plane SCENE.
+    public static final int MAX_FRAME_BYTES = 136 * 1024 * 1024;
 
     public enum Format {
         RGBA8(1), R32F(2);
@@ -20,7 +21,11 @@ public final class FrameLayout {
     }
 
     public enum ColorSpace {
-        UNSPECIFIED(0), LINEAR(1), SRGB(2);
+        UNSPECIFIED(0), LINEAR(1), SRGB(2),
+        /** Linear SCENE with an ownership bit in the packed translucent-depth metadata. */
+        LINEAR_OWNED_DEPTH(3),
+        /** Plane 3 contains the sparse, per-pixel transparent fragment lists for this crop. */
+        LINEAR_FRAGMENTS(4);
 
         final int code;
         ColorSpace(int code) { this.code = code; }

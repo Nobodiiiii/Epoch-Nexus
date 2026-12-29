@@ -67,7 +67,7 @@ public final class ZoneRenderScheduleTest {
                 && !new ZoneFrameWire.RenderFrame(layout, bounds, 5, special, false, wide).presents(),
                 "Presentation follows authority on either side");
         }
-        check(new ZoneFrameWire.Area(0, 0, 3840, 2001).bytes(3) == 3840 * 2001 * 12, "One atomic scene uses three native planes");
+        check(new ZoneFrameWire.Area(0, 0, 3840, 2001).bytes(4) == 3840 * 2001 * 16, "One atomic scene uses four native planes");
 
         var posts = new AtomicInteger();
         var pacer = new ZoneRenderPacer(time::get, posts::incrementAndGet);

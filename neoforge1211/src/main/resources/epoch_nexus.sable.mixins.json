@@ -1,0 +1,11 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "com.nobodiiiii.nexus.mixin.sable",
+  "plugin": "com.nobodiiiii.nexus.mixin.sable.SableMixinPlugin",
+  "compatibilityLevel": "JAVA_21",
+  "client": ["BlockGetterMixin", "PhysicsTicketsMixin", "PhysicsSystemMixin", "RenderDispatcherMixin", "AssemblyMixin", "LevelAcceleratorMixin", "ConnectedGridMixin",
+    "VoxelBakeryMixin", "VoxelPipelineMixin", "VoxelNeighborhoodMixin", "MassTrackerMixin", "LoadPoseMixin",
+    "PlotChunkHolderMixin", "HeatMapSplitMixin", "SubLevelContainerMixin"],
+  "injectors": { "defaultRequire": 1 }
+}

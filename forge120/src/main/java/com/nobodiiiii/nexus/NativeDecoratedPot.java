@@ -51,7 +51,7 @@ final class NativeDecoratedPot {
                 || encoded.contains("tag") && !encoded.contains("tag", Tag.TAG_COMPOUND))
             throw new IOException("Invalid decorated pot item count or metadata");
         ItemStack stack = ItemStack.of(encoded.copy());
-        if (!stack.is(Items.DECORATED_POT) || !NativeStates.itemEnabled(stack, destination.level()))
+        if (!stack.is(Items.DECORATED_POT) || !ForgeWorldAdapter.itemEnabled(stack, destination.level()))
             throw new IOException("Decorated pot item is unavailable at the destination");
         CompoundTag tag = encoded.getCompound("tag");
         BlockState state = placementState(tag);
@@ -80,7 +80,7 @@ final class NativeDecoratedPot {
             if (id == null || !value.equals(id.toString())) throw new IOException("Invalid decoration identity " + value);
             Item item = BuiltInRegistries.ITEM.getOptional(id).orElse(null);
             if (item == null || !id.equals(BuiltInRegistries.ITEM.getKey(item))
-                    || !NativeStates.itemEnabled(new ItemStack(item), level))
+                    || !ForgeWorldAdapter.itemEnabled(new ItemStack(item), level))
                 throw new IOException("Unknown or disabled decorated pot material " + value);
         }
     }

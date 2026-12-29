@@ -4,7 +4,8 @@ import java.util.Objects;
 import java.util.UUID;
 
 public final class ZoneProtocol {
-    public static final int SCHEMA = 4, VERSION = 7, PREPARED_HANDOFF = 1;
+    public static final int SCHEMA = 4, VERSION = 9, PREPARED_HANDOFF = 2;
+    public static final int FRAME_PIPELINE = 20, SESSION_PIPELINE = 20;
     public static final String MAIN = "main";
     public static final String PROJECTION_MARKER = "zone-projection.json";
 

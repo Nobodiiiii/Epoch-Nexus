@@ -6,18 +6,17 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.phys.BlockHitResult;
-import net.minecraftforge.common.ForgeMod;
 import net.minecraft.network.protocol.game.ClientboundPlayerPositionPacket.RelativeArgument;
 
 import java.util.Set;
 
 final class ZoneNativeInteraction {
     static double blockReach(Player player) {
-        return Math.min(ZoneInteractionRules.MAX_REACH, player.getAttributeValue(ForgeMod.REACH_DISTANCE.get()));
+        return Math.min(ZoneInteractionRules.MAX_REACH, player.getReachDistance());
     }
 
     static double entityReach(Player player) {
-        return Math.min(ZoneInteractionRules.MAX_REACH, player.getAttributeValue(ForgeMod.ATTACK_RANGE.get()));
+        return Math.min(ZoneInteractionRules.MAX_REACH, player.getAttackRange());
     }
 
     static void breakAction(ServerPlayer player, ServerLevel level, BlockHitResult hit, ServerboundPlayerActionPacket.Action action) {

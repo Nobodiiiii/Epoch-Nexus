@@ -1,0 +1,111 @@
+apply from: '../gradle/portable.gradle'
+def jdk8 = javaToolchains.launcherFor { languageVersion = JavaLanguageVersion.of(8) }
+
+// Use the shared assets and translations as the only source of truth for legacy resource packs.
+def resourceRoot = file('../src/shared/resources')
+def legacyAssets = tasks.register('legacyAssets', Sync) {
+    def classic = gameVersion == '1.7.10'
+    inputs.property 'gameVersion', gameVersion
+    from(resourceRoot) {
+        include 'assets/**'
+        exclude 'assets/epoch_nexus/blockstates/**', 'assets/epoch_nexus/models/block/**'
+        if (classic) exclude 'assets/epoch_nexus/models/**'
+    }
+    if (classic) {
+        from(new File(resourceRoot, 'assets/epoch_nexus/textures/item')) { into 'assets/epoch_nexus/textures/items' }
+        from(new File(resourceRoot, 'assets/epoch_nexus/textures/block')) {
+            include 'zone_proxy_dormant.png'
+            into 'assets/epoch_nexus/textures/blocks'
+        }
+        from(new File(resourceRoot, 'assets/epoch_nexus/textures/block/unknown_block.png')) {
+            into 'assets/epoch_nexus/textures/items'
+            rename 'unknown_block.png', 'unavailable_item.png'
+        }
+    } else {
+        from(new File(resourceRoot, 'data/epoch_nexus/recipes')) {
+            into 'assets/epoch_nexus/recipes'
+            filter { line -> line.replace('minecraft:amethyst_shard', 'minecraft:ender_pearl') }
+        }
+    }
+    into layout.buildDirectory.dir('generated/legacyAssets')
+    doLast {
+        File root = new File(destinationDir, 'assets/epoch_nexus')
+        def output = { String name, String data ->
+            File target = new File(root, name)
+            target.parentFile.mkdirs()
+            target.setText(data + '\n','UTF-8')
+        }
+        ['en_us', 'zh_cn'].each { language ->
+            Map messages = new groovy.json.JsonSlurper().parse(new File(root,"lang/${language}.json"),'UTF-8')
+            String fileName = classic ? language.substring(0,3) + language.substring(3).toUpperCase(Locale.ROOT) : language
+            output("lang/${fileName}.lang", messages.collect { name, value ->
+                def key = name.startsWith('item.') ? name + '.name' : name.startsWith('block.') ? 'tile.' + name.substring(6) + '.name' : name
+                key + '=' + value.replace('\n', ' ')
+            }.join('\n'))
+        }
+        if (!classic) {
+            def variants = (0..15).collectEntries { [("code=" + it): [model: 'epoch_nexus:zone_proxy_dormant']] }
+            output('blockstates/zone_proxy.json', groovy.json.JsonOutput.toJson([variants: variants]))
+            output('models/block/zone_proxy_dormant.json', '{"parent":"minecraft:block/cube_all","textures":{"all":"epoch_nexus:block/zone_proxy_dormant"}}')
+        }
+    }
+}
+sourceSets.main.resources.srcDir legacyAssets
+
+sourceSets.main.java.srcDir '../src/legacy/java'
+sourceSets.main.resources.srcDir '../src/legacy/resources'
+tasks.named('processResources') {
+    inputs.property 'gameVersion', gameVersion
+    filesMatching('mcmod.info') { expand(nexusVersion: project.version, gameVersion: project.ext.gameVersion) }
+    exclude 'data/**'
+}
+tasks.named('jar', Jar).configure {
+    manifest {
+        // Direct LWJGL 3 WGL, GL capabilities and GL*C symbols must not become LWJGL 2 wrapper names.
+        if (gameVersion == '1.7.10') attributes 'Lwjgl3ify-Aware': 'true'
+        attributes 'FMLCorePlugin': 'com.nobodiiiii.nexus.hooks.LegacyPlugin',
+            'FMLCorePluginContainsFMLMod': 'true',
+            'Implementation-Version': project.version
+    }
+}
+
+
+sourceSets {
+    legacyAudit {
+        java.setSrcDirs(['../src/audit/legacy/java', 'src/legacyAudit/java'])
+        compileClasspath += sourceSets.main.output + sourceSets.main.compileClasspath
+        runtimeClasspath += sourceSets.main.output + sourceSets.main.compileClasspath
+    }
+}
+tasks.named('compileLegacyAuditJava', JavaCompile).configure {
+    source file('../src/test/java/com/nobodiiiii/nexus/bridge/TestFiles.java')
+    source fileTree('../src/audit/terrain/java') { include '**/*.java' }
+}
+def nativeAudit = tasks.register('legacyNativeAudit', JavaExec) {
+    dependsOn 'legacyAuditClasses'
+    javaLauncher = jdk8
+    mainClass = 'com.nobodiiiii.nexus.LegacyNativeAudit'
+    classpath = sourceSets.legacyAudit.runtimeClasspath
+    jvmArgs '-ea', '-Dfile.encoding=UTF-8'
+    workingDir = layout.buildDirectory
+}
+def hookAudit = tasks.register('legacyHookAudit', JavaExec) {
+    dependsOn 'legacyAuditClasses'
+    javaLauncher = jdk8
+    mainClass = 'com.nobodiiiii.nexus.LegacyHookAudit'
+    classpath = sourceSets.legacyAudit.runtimeClasspath
+    jvmArgs '-Xverify:all', '-ea', '-Dfile.encoding=UTF-8'
+    workingDir = layout.buildDirectory
+    def forge = gameVersion + '-' + forgeVersion
+    def srg = gameVersion == '1.7.10' ? layout.buildDirectory.file('rfg/srg_merged_minecraft.jar').get().asFile :
+        new File(gradle.gradleUserHomeDir, "caches/forge_gradle/minecraft_user_repo/net/minecraftforge/forge/${forge}/forge-${forge}-srg.jar")
+    args srg.absolutePath
+    if (gameVersion == '1.12.2' && project.hasProperty('nexusRendererPatch')) {
+        def config = new File(gradle.gradleUserHomeDir, 'caches/forge_gradle/minecraft_user_repo/de/oceanlabs/mcp/mcp_config/1.12.2-20200226.224830')
+        args file('../.minecraft/versions/1.12.2-Forge/1.12.2-Forge.jar').absolutePath,
+            file(project.property('nexusRendererPatch')).absolutePath, new File(config,'obf_to_srg.tsrg').absolutePath
+    }
+}
+
+tasks.named('nexusAudit') { dependsOn hookAudit, nativeAudit }
+tasks.register('nexusQuick') { dependsOn hookAudit }

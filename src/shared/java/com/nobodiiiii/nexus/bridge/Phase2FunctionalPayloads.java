@@ -93,7 +93,7 @@ public final class Phase2FunctionalPayloads {
     }
 
     private static SnbtFields hive(SnbtFields source, String target) throws IOException {
-        if (!Arrays.asList("1.16.5", "1.18.2", "1.20.1").contains(target) || !HIVE_KEYS.containsAll(source.keys())
+        if (!GameVersion.supports(target, GameVersion.Feature.BEEHIVES) || !HIVE_KEYS.containsAll(source.keys())
                 || source.has("FlowerPos") && !position(source.compound("FlowerPos"))) return null;
         if (!source.has("Bees")) return source.copy();
         List<String> occupants = SnbtFields.list(source.raw("Bees"));

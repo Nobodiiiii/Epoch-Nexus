@@ -1,6 +1,6 @@
 package com.nobodiiiii.nexus;
 
-import com.nobodiiiii.nexus.zone.ZoneFrameWire;
+import com.nobodiiiii.nexus.zone.ZoneEnvironmentWire;
 import com.nobodiiiii.nexus.zone.ZoneViewChannel;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.network.protocol.game.ClientboundGameEventPacket;
@@ -15,6 +15,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 /** Synchronizes only the shared visual clock and weather; the native simulation keeps its own game ticks. */
 final class ZoneClimate {
+    static final boolean ENABLED = Features.ENV_TIME || Features.ENV_WEATHER;
     private final ServerLevel level;
     private final boolean special, daylightRule, weatherRule;
     private final ZoneViewChannel channel;
@@ -24,7 +25,7 @@ final class ZoneClimate {
         thread.setDaemon(true);
         return thread;
     });
-    private volatile ZoneFrameWire.Environment sample;
+    private volatile ZoneEnvironmentWire.Environment sample;
     private volatile String error = "";
     private long broadcast = -1;
 
@@ -32,8 +33,8 @@ final class ZoneClimate {
         this.level = level;
         this.special = special;
         this.channel = channel;
-        daylightRule = level.getGameRules().getBoolean(GameRules.RULE_DAYLIGHT);
-        weatherRule = level.getGameRules().getBoolean(GameRules.RULE_WEATHER_CYCLE);
+        daylightRule = Features.ENV_TIME && level.getGameRules().getBoolean(GameRules.RULE_DAYLIGHT);
+        weatherRule = Features.ENV_WEATHER && level.getGameRules().getBoolean(GameRules.RULE_WEATHER_CYCLE);
         if (special) rules(false, false);
     }
 
@@ -51,12 +52,15 @@ final class ZoneClimate {
         Nexus.bridge().diagnostics.put("zoneClimateError", error);
     }
 
-    static ZoneFrameWire.Environment capture(ServerLevel level) {
+    static ZoneEnvironmentWire.Environment capture(ServerLevel level) {
+        long dayTime = Features.ENV_TIME ? level.getDayTime() : 0;
+        if (!Features.ENV_WEATHER)
+            return new ZoneEnvironmentWire.Environment(level.getGameTime(), dayTime, 0, 0, false, false);
         float rain = level.getRainLevel(1);
         // Vanilla's getter multiplies thunder by rain for rendering.
         float thunder = rain == 0 ? 0 : Math.min(level.getThunderLevel(1) / rain, 1);
         ServerLevelData data = (ServerLevelData) level.getLevelData();
-        return new ZoneFrameWire.Environment(level.getGameTime(), level.getDayTime(), rain, thunder, data.isRaining(), data.isThundering());
+        return new ZoneEnvironmentWire.Environment(level.getGameTime(), dayTime, rain, thunder, data.isRaining(), data.isThundering());
     }
 
     private void exchange() {
@@ -72,14 +76,19 @@ final class ZoneClimate {
         } finally { inFlight.set(false); }
     }
 
-    static void apply(ServerLevel level, ZoneFrameWire.Environment weather, boolean sendTime, boolean sendWeather) {
-        level.setDayTime(weather.dayTime);
-        ServerLevelData data = (ServerLevelData) level.getLevelData();
-        boolean rainChanged = data.isRaining() != weather.raining;
-        data.setRaining(weather.raining);
-        data.setThundering(weather.thundering);
-        level.setRainLevel(weather.rain);
-        level.setThunderLevel(weather.thunder);
+    static void apply(ServerLevel level, ZoneEnvironmentWire.Environment weather, boolean sendTime, boolean sendWeather) {
+        sendTime &= Features.ENV_TIME;
+        sendWeather &= Features.ENV_WEATHER;
+        if (Features.ENV_TIME) level.setDayTime(weather.dayTime);
+        boolean rainChanged = false;
+        if (Features.ENV_WEATHER) {
+            ServerLevelData data = (ServerLevelData) level.getLevelData();
+            rainChanged = data.isRaining() != weather.raining;
+            data.setRaining(weather.raining);
+            data.setThundering(weather.thundering);
+            level.setRainLevel(weather.rain);
+            level.setThunderLevel(weather.thunder);
+        }
         if (!sendTime && !sendWeather && !rainChanged) return;
         for (var observer : level.players()) {
             if (sendTime) observer.connection.send(new ClientboundSetTimePacket(level.getGameTime(), weather.dayTime,
@@ -94,8 +103,8 @@ final class ZoneClimate {
     }
 
     private void rules(boolean daylight, boolean weather) {
-        level.getGameRules().getRule(GameRules.RULE_DAYLIGHT).set(daylight, level.getServer());
-        level.getGameRules().getRule(GameRules.RULE_WEATHER_CYCLE).set(weather, level.getServer());
+        if (Features.ENV_TIME) level.getGameRules().getRule(GameRules.RULE_DAYLIGHT).set(daylight, level.getServer());
+        if (Features.ENV_WEATHER) level.getGameRules().getRule(GameRules.RULE_WEATHER_CYCLE).set(weather, level.getServer());
     }
 
     void stop(boolean restoreRules) {

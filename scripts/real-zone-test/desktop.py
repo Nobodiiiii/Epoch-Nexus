@@ -24,6 +24,7 @@
 import ctypes
 from ctypes import wintypes
 import os
+import queue
 import threading
 import time
 
@@ -45,7 +46,9 @@ class PrivateDesktop:
         self.handle = self.home = None
         self.stopping = threading.Event()
         self.input_wake = threading.Event()
-        self.switch_lock = threading.Lock()
+        # User32 can deliver another window message before SwitchDesktop returns.
+        # Neither window procedure may block on the other or on the input guard.
+        self.switches = queue.SimpleQueue()
         self.threads = []
         self.error = None
         self.abort_job = None
@@ -113,8 +116,6 @@ class PrivateDesktop:
         bind(u, "DispatchMessageW", c.c_ssize_t, c.POINTER(w.MSG))
         bind(u, "LoadIconW", w.HICON, w.HINSTANCE, c.c_void_p)
         bind(u, "LoadCursorW", w.HANDLE, w.HINSTANCE, c.c_void_p)
-        bind(u, "RegisterHotKey", w.BOOL, w.HWND, c.c_int, w.UINT, w.UINT)
-        bind(u, "UnregisterHotKey", w.BOOL, w.HWND, c.c_int)
         bind(u, "RegisterWindowMessageW", w.UINT, w.LPCWSTR)
         bind(u, "EnumDesktopWindows", w.BOOL, w.HANDLE, self.EnumWindowProc, w.LPARAM)
         bind(u, "EnumChildWindows", w.BOOL, w.HWND, self.EnumWindowProc, w.LPARAM)
@@ -152,13 +153,17 @@ class PrivateDesktop:
                 self.user.CloseDesktop(current)
         return None
 
-    def switch(self, show_game):
-        with self.switch_lock:
-            if self.stopping.is_set() or (show_game and self.error is not None):
+    def switch_loop(self, ready):
+        ready.set()
+        while True:
+            show_game = self.switches.get()
+            if show_game is None or self.stopping.is_set():
                 return
+            if show_game and self.error is not None:
+                continue
             source, target = (self.home_name, self.handle) if show_game else (self.name, self.home)
             if self.input_desktop_name() != source:
-                return
+                continue
             if not self.user.SwitchDesktop(target):
                 print(f"[桌面] 切换失败（{ctypes.WinError(ctypes.get_last_error())}）", flush=True)
             self.input_wake.set()
@@ -185,16 +190,16 @@ class PrivateDesktop:
 
     def start(self, job_members, abort_job):
         self.abort_job = abort_job
+        self.start_worker("switch", self.switch_loop)
         self.start_worker("input", self.guard_input, job_members)
         self.start_worker("tray", self.control_loop, True)
-        print("[桌面] 点击 Epoch Nexus 时区验证托盘图标查看，按 Ctrl+Alt+F10 或点击返回按钮回到工作桌面。",
+        print("[桌面] 点击 Epoch Nexus 时区验证托盘图标查看，点击返回按钮回到工作桌面。",
               flush=True)
 
     def record_error(self, error):
-        with self.switch_lock:
-            if self.error is not None or self.stopping.is_set():
-                return
-            self.error = error
+        if self.error is not None or self.stopping.is_set():
+            return
+        self.error = error
         if self.abort_job is not None:
             self.abort_job()
 
@@ -286,23 +291,23 @@ class PrivateDesktop:
                     if bounds is not None:
                         rects[bounds] = now + 1
 
-                with self.switch_lock:
-                    self.clip_rects = rects
-                    current = self.input_desktop_name()
-                    if current == self.home_name and rects:
-                        self.checked(u.SetThreadDesktop(self.home))
-                        try:
+                self.clip_rects = rects
+                current = self.input_desktop_name()
+                if current == self.home_name and rects:
+                    self.checked(u.SetThreadDesktop(self.home))
+                    try:
+                        if self.input_desktop_name() == self.home_name:
                             self.release_mouse_clip()
-                        finally:
-                            self.checked(u.SetThreadDesktop(self.handle))
+                    finally:
+                        self.checked(u.SetThreadDesktop(self.handle))
 
                 for hwnd, owner in owned.items():
                     if self.stopping.is_set() or self.input_wake.is_set():
                         break
                     if self.window_owner(hwnd) != owner:
                         continue
-                    # EnableWindow can call the game synchronously, so leave
-                    # the switch lock free for the tray and return controls.
+                    # EnableWindow can call the game synchronously. Only the
+                    # input guard waits for that call.
                     if current == self.name:
                         if hwnd in disabled:
                             u.EnableWindow(hwnd, True)
@@ -322,7 +327,7 @@ class PrivateDesktop:
     def control_loop(self, ready, tray):
         c, w, u = self.c, self.w, self.user
         hwnd = None
-        registered = hotkey = icon_added = False
+        registered = icon_added = False
         role = "tray" if tray else "return"
         class_name = f"{self.name}-{role}"
         instance = self.checked(self.kernel.GetModuleHandleW(None))
@@ -337,13 +342,13 @@ class PrivateDesktop:
         def wndproc(window, message, wp, lp):
             try:
                 if tray and message == WM_TRAY and (lp & 0xFFFF) in (0x0202, 0x0400, 0x0401):
-                    self.switch(True)
-                elif not tray and ((message == 0x0312 and wp == CONTROL_ID) or
-                                   (message == 0x0111 and wp == CONTROL_ID and lp)):
-                    self.switch(False)
+                    self.switches.put(True)
+                elif not tray and message == 0x0111 and wp == CONTROL_ID and lp:
+                    self.switches.put(False)
                 elif message == WM_CLOSE:
                     if not tray:
-                        self.switch(False)
+                        self.switches.put(False)
+                    return 0
                 elif tray and message == taskbar_created and not self.stopping.is_set():
                     add_icon()
                 else:
@@ -373,17 +378,14 @@ class PrivateDesktop:
                 icon.cbSize, icon.hWnd, icon.uID = c.sizeof(icon), hwnd, CONTROL_ID
                 icon.uFlags, icon.uCallbackMessage = 0x87, WM_TRAY  # MESSAGE | ICON | TIP | SHOWTIP
                 icon.hIcon = window_class.hIcon
-                icon.szTip = "Epoch Nexus 时区验证 · 点击查看，Ctrl+Alt+F10 返回"
+                icon.szTip = "Epoch Nexus 时区验证 · 点击查看，使用返回按钮回到工作桌面"
                 icon.uVersion = 4  # NOTIFYICON_VERSION_4
                 add_icon()
                 icon_added = True
             else:
                 self.checked(u.CreateWindowExW(
-                    0, "BUTTON", "返回工作桌面（Ctrl+Alt+F10）", 0x50000000,
+                    0, "BUTTON", "返回工作桌面", 0x50000000,
                     0, 0, 438, 42, hwnd, CONTROL_ID, instance, None))
-                hotkey = bool(u.RegisterHotKey(hwnd, CONTROL_ID, 0x4003, 0x79))  # CTRL | ALT | NOREPEAT, F10
-                if not hotkey:
-                    print("[桌面] Ctrl+Alt+F10 注册失败，仍可点击返回按钮。", flush=True)
             ready.set()
             message = w.MSG()
             while not self.stopping.is_set():
@@ -398,8 +400,6 @@ class PrivateDesktop:
         finally:
             if icon_added:
                 self.shell.Shell_NotifyIconW(2, c.byref(icon))
-            if hotkey:
-                u.UnregisterHotKey(hwnd, CONTROL_ID)
             if hwnd:
                 u.DestroyWindow(hwnd)
             if registered:
@@ -418,23 +418,26 @@ class PrivateDesktop:
 
     def close(self):
         u = self.user
+        self.stopping.set()
+        self.switches.put(None)
+        self.input_wake.set()
         try:
-            with self.switch_lock:
-                self.stopping.set()
-                self.input_wake.set()
-                if self.handle and self.input_desktop_name() == self.name:
-                    self.checked(u.SwitchDesktop(self.home))
-                self.input_desktop_after_close = self.input_desktop_name()
-                if self.clip_rects and self.input_desktop_name() == self.home_name:
-                    previous_dpi = u.SetThreadDpiAwarenessContext(self.w.HANDLE(-4))
-                    try:
-                        self.release_mouse_clip()
-                    finally:
-                        if previous_dpi:
-                            u.SetThreadDpiAwarenessContext(previous_dpi)
+            if self.handle and self.input_desktop_name() == self.name:
+                self.checked(u.SwitchDesktop(self.home))
         finally:
             for thread in self.threads:
                 thread.join(timeout=5)
+            # A tray request already in User32 may have completed during shutdown.
+            if self.handle and self.input_desktop_name() == self.name:
+                self.checked(u.SwitchDesktop(self.home))
+            self.input_desktop_after_close = self.input_desktop_name()
+            if self.clip_rects and self.input_desktop_after_close == self.home_name:
+                previous_dpi = u.SetThreadDpiAwarenessContext(self.w.HANDLE(-4))
+                try:
+                    self.release_mouse_clip()
+                finally:
+                    if previous_dpi:
+                        u.SetThreadDpiAwarenessContext(previous_dpi)
             if any(thread.is_alive() for thread in self.threads):
                 raise TimeoutError("等待后台桌面线程退出超时")
             try:

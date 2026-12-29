@@ -3,7 +3,7 @@ package com.nobodiiiii.nexus;
 import com.mojang.blaze3d.pipeline.RenderTarget;
 import com.mojang.blaze3d.platform.Window;
 import com.mojang.blaze3d.systems.RenderSystem;
-import com.mojang.blaze3d.vertex.Tesselator;
+import com.nobodiiiii.nexus.bridge.NexusLog;
 import com.nobodiiiii.nexus.bridge.AutoRuntime;
 import com.nobodiiiii.nexus.bridge.WorldAccess;
 import com.nobodiiiii.nexus.gpu.GpuBridgeLoader;
@@ -18,7 +18,6 @@ import com.nobodiiiii.nexus.zone.ZoneFrameWire.RenderFrame;
 import com.nobodiiiii.nexus.zone.ZoneFrameWire.Stamp;
 import com.nobodiiiii.nexus.zone.ZoneFrameWire.UiGeometry;
 import com.nobodiiiii.nexus.zone.ZoneRenderPacer;
-import com.nobodiiiii.nexus.zone.ZoneRenderSchedule;
 import com.nobodiiiii.nexus.zone.ZoneRenderSchedule.Mode;
 import com.nobodiiiii.nexus.zone.ZoneScreenWire;
 import com.nobodiiiii.nexus.zone.ZoneTelemetry;
@@ -50,14 +49,18 @@ public final class ZoneFramePresenter {
     private static UiGeometry geometry;
     private static Mode previousMode;
     private static long bytes, composited, hiddenDraws, idleBytes, idleComposited, idleDraws, nextGpuDiagnostic;
-    private static ZoneCameraMath.CameraFramePacket renderedPeerView;
+    private static ZoneCameraMath.CameraFramePacket renderingPeerView, renderedPeerView;
+    private static ZoneFrameSync.Config renderConfig;
     private static RenderFrame renderedWorld;
     private static ScreenFrames screenFrames;
     private static ZoneOverlayPass writingScreen;
+    private static final ModernHotbar HOTBAR = new ModernHotbar();
     private static int renderedScreen;
+    private static boolean hudOnly;
     private record Presentation(long epoch, long resource, long sample, String lane, String backend, String source) {}
     private static Presentation pending, displayed;
-    private static boolean swap, readyToRaise, incompleteScene;
+    private static boolean swap, readyToRaise, incompleteScene, missingPair, skipNextSwap, layoutCover;
+    private static ZoneLandingFrame landing;
     private static String missingReason;
     private static long displayedEpoch = -1;
     static Consumer<RenderTarget> presentDiagnostics;
@@ -66,8 +69,6 @@ public final class ZoneFramePresenter {
     static void wake() { PACER.wake(); }
     public static void lightChanged() { ZoneSectionVisibility.lightChanged(); }
 
-    static boolean drawsHiddenWorld(ZoneRenderSchedule.Decision mode, int backend) { return backend != 0 && mode.hybrid(); }
-
     // ZoneCameraClient disables shared rendering while the boundary is closed. Keep the
     // main window's native world and HUD live, without presenting the previous layout.
     static boolean canPresentDuringEdit(ZoneFrameSync.Config config, RenderFrame world) {
@@ -75,7 +76,7 @@ public final class ZoneFramePresenter {
     }
 
     static com.nobodiiiii.nexus.bridge.ChunkKey prewarmFocus() {
-        var sync = ZoneLocalSession.frames();
+        var sync = ZoneRenderSession.frames();
         var config = sync == null ? null : sync.config();
         if (config == null || !sync.decision().prepares()) return null;
         var landing = sync.warmLanding();
@@ -86,9 +87,16 @@ public final class ZoneFramePresenter {
     }
 
     public static void bindFrameTarget(RenderTarget target, boolean viewport) {
+        prepareFrame();
+        target.bindWrite(viewport);
+    }
+
+    public static void prepareFrame() {
         destroyReleasedWorkers(false);
         var client = Minecraft.getInstance();
-        var sync = ZoneLocalSession.frames();
+        // A lobby lease may outlive the integrated server or be renewed at the title
+        // screen. Only a mounted world may suppress swaps or take over the window.
+        var sync = worldFrames(client.level != null, ZoneRenderSession.frames());
         if (attached != sync || sync != null && peerRevision != sync.peerRevision()) {
             detach(client);
             attached = sync;
@@ -98,9 +106,8 @@ public final class ZoneFramePresenter {
                 windowHandoff = new ZoneWindowHandoff(sync, !AutoRuntime.managed());
             }
         }
-        geometry = sync == null ? null : ZoneLocalSession.sampleGeometry(client);
-        var host = ZoneLocalSession.main();
-        if (host != null) host.viewport(geometry);
+        geometry = sync == null ? null : ModernRenderPlatform.sampleGeometry(client);
+        ZoneRenderSession.viewport(geometry);
         var config = sync == null ? null : sync.config();
         if (sync != null) {
             var lease = sync.connectedLease();
@@ -113,15 +120,19 @@ public final class ZoneFramePresenter {
                 library.whenComplete((result, failure) -> wake());
             }
             loadNative(client);
-            if (nativeLoaded) windowHandoff.update(client, config, geometry, false);
+            if (nativeLoaded) windowHandoff.update(config, geometry, false, null);
             boolean disableVsync = !windowHandoff.front() || config != null && !sync.ownsAuthority(config);
             if (peerVsync != disableVsync) {
                 peerVsync = disableVsync;
                 client.getWindow().updateVsync(!peerVsync && ZoneNativeCamera.vsync(client));
             }
             if (config != null) prepareGpu(client, sync, config);
+            else HOTBAR.prepare(sync, null, false, 0);
         }
-        target.bindWrite(viewport);
+    }
+
+    static ZoneFrameSync worldFrames(boolean hasLevel, ZoneFrameSync sync) {
+        return hasLevel ? sync : null;
     }
 
     private static void loadNative(Minecraft client) {
@@ -144,14 +155,35 @@ public final class ZoneFramePresenter {
         }
     }
 
+    private static int layer(boolean active) {
+        if (!Features.MENU) return 0;
+        int screen=active ? ZoneRemoteUi.reading() : ZoneRemoteUi.writing();
+        var client=Minecraft.getInstance();
+        if (screen!=0 || client.screen!=null || client.getOverlay()!=null || client.options.hideGui) return screen;
+        return ZoneRenderSession.useHud(active);
+    }
+
+    private static boolean matchesLayer(ZoneFrameSync.Config config,int revision) {
+        return ZoneScreenWire.isUseHud(revision) ? currentUiGeometry(config) : ZoneRemoteUi.matchesGeometry(config);
+    }
+
+    static boolean capturingUseHud() { return ZoneScreenWire.isUseHud(renderedScreen) && ScreenOverlay.capturingScreen(); }
+
     private static void prepareGpu(Minecraft client, ZoneFrameSync sync, ZoneFrameSync.Config config) {
-        var mode = sync.decision();
         boolean active = sync.ownsAuthority(config);
-        int screen = active ? ZoneRemoteUi.reading() : ZoneRemoteUi.writing();
-        if (nativeLoaded && gpu == null && !gpuDisabled && (mode.prepares() || screen != 0)) {
+        int screen=layer(active);
+        // Keep the controller's already presented hotbar during the loan.
+        int bar=HOTBAR.prepare(sync,config,client.player!=null && client.screen==null
+            && !client.options.hideGui && ZoneInventorySwitch.remoteSelected(),active && ZoneScreenWire.isUseHud(screen) ? 0 : screen);
+        if (screen==0) screen=bar;
+        // An empty or distant zone can request a native inventory before it contributes any scene pixels.
+        // Finish negotiating the transport without scheduling a hidden world draw.
+        var plan = sync.plan(config, screen, windowHandoff.front(), false);
+        if (nativeLoaded && gpu == null && !gpuDisabled && plan.prepare()) {
             try {
+                if (!ZoneRenderCapture.prepare(config.bounds().isBlockBox())) return;
                 if (worker == null) {
-                    worker = new OffscreenContext(client.getWindow().getWindow());
+                    worker = new OffscreenContext(new com.nobodiiiii.nexus.gpu.GlfwWorker(client.getWindow().getWindow()));
                     worker.started().whenComplete((result, failure) -> wake());
                 } else if (worker.started().isDone()) {
                     worker.started().getNow(null);
@@ -163,20 +195,12 @@ public final class ZoneFramePresenter {
                 Nexus.bridge().diagnostics.put("zoneGpuBridge", failure.toString());
             }
         }
-        if (gpu != null) {
-            int lanes = 0;
-            if (config.gpu()) {
-                if (mode.hybrid() || active) lanes = (1 << Lane.DEPTH.ordinal()) | (1 << Lane.SCENE.ordinal());
-                if (screen != 0) lanes |= 1 << Lane.FINAL.ordinal();
-            }
-            gpu.configure(config.nativeWidth(), config.nativeHeight(), config.layout().resourceEpoch, config.uiEpoch(), config.epoch(),
-                config.layout().borderRevision, lanes, mode.prepares() || screen != 0, screen, active);
-        }
+        if (gpu != null) plan.apply(gpu, config);
         long now = System.nanoTime();
         if (now >= nextGpuDiagnostic) {
             nextGpuDiagnostic = now + 1_000_000_000L;
             var diagnostics = Nexus.bridge().diagnostics;
-            if (gpu != null) diagnostics.put("zoneGpuTransport", gpu.diagnostics());
+            if (Features.DETAILS && gpu != null) diagnostics.put("zoneGpuTransport", gpu.diagnostics());
             if (config.gpu()) diagnostics.remove("zoneGpuUnavailable");
             else diagnostics.put("zoneGpuUnavailable", gpu == null
                 ? gpuDisabled ? diagnostics.getOrDefault("zoneGpuBridge", "gpu_initialization_failed") : "waiting_for_gpu_worker"
@@ -242,49 +266,152 @@ public final class ZoneFramePresenter {
 
     static void worldRendered(RenderFrame frame) { renderedWorld = frame; }
 
+    static boolean receivingHandoff() {
+        return windowHandoff != null && !windowHandoff.front() && attached != null && attached.ownsAuthority(attached.config());
+    }
+
+    static boolean blocksInput() {
+        return windowHandoff != null && windowHandoff.blocksInput() && Minecraft.getInstance().level != null;
+    }
+
+    // Check the actual camera, not the asynchronous schedule. The first camera of a new
+    // owner can require the peer before ACTIVE_HYBRID has made it around the control link.
+    static String handoffIssue(ZoneFrameSync.Config config, RenderFrame world, boolean landingReady, boolean composited) {
+        if (world == null || !world.presents() || world.special != config.specialOwns()
+                || world.camera == null || !config.matches(world.camera)) return "waiting_for_arrival_view";
+        if (!landingReady) return "waiting_for_landing_mesh";
+        if (!composited && config.needsScene(world.camera))
+            return "waiting_for_handoff_scene";
+        return null;
+    }
+
+    static boolean supersededCells(ZoneFrameSync.Config config, RenderFrame world) {
+        return world != null && !config.bounds().cells().equals(world.bounds.cells());
+    }
+
+    static void coverLayout() {
+        layoutCover = true;
+        if (pending != null && pending.lane.equals("hybrid")) pending = null;
+        compositeStatus("held", "waiting_for_cell_scene");
+    }
+
+    static void holdForPair(boolean stalled) {
+        // Keep polling and publishing the next camera. Native menus must still open
+        // while the world lanes are starting, recovering or waiting for a complete pair.
+        missingPair = incompleteScene = Minecraft.getInstance().screen == null && ZoneRemoteUi.reading() == 0;
+        compositeStatus("held", stalled ? "paired_scene_stalled" : "waiting_for_paired_scene");
+    }
+
     static void rejectIncompleteScene() {
-        incompleteScene = true;
+        missingPair = incompleteScene = Minecraft.getInstance().screen == null && ZoneRemoteUi.reading() == 0;
         compositeStatus("held", "composition_error");
     }
 
     public static void renderWorld(GameRenderer renderer, float partial, long time, boolean level) {
+        int mode = beginRender(level);
+        try {
+            if (mode >= 0) ModernPlatform.render(renderer, partial, time, mode != 0);
+        } finally {
+            endRender();
+        }
+    }
+
+    /** NeoForge calls the native renderer in runTick. -1 skips it, 0/1 are its level flag. */
+    public static int beginRender(boolean level) {
+        hudOnly = false;
+        renderingPeerView = null;
         renderedWorld = null;
         renderedScreen = 0;
         pending = null;
         missingReason = null;
-        incompleteScene = false;
+        incompleteScene = missingPair = layoutCover = false;
         var client = Minecraft.getInstance();
-        ZoneRemoteUi.tick(client);
+        if (Features.MENU) ZoneRemoteUi.tick(client);
         var sync = attached;
         var config = sync == null ? null : sync.config();
+        renderConfig = config;
         activeFrame = config == null || sync.ownsAuthority(config);
-        if (activeFrame && config != null) ZoneNativeInput.preparePresentation(client, config.epoch());
+        if (activeFrame && config != null && ZoneNativeInput.preparePresentation(client, config.epoch())) {
+            float modifier = sync.incomingFov(config.epoch());
+            if (!Float.isFinite(modifier)) modifier = client.player.getFieldOfViewModifier();
+            ZoneCameraClient.restoreModifier(client.gameRenderer, modifier);
+            // Gui slowly adapts to the local spectator's last location, which may be
+            // underground. Seed it once from the actual arrival eye before drawing the HUD.
+            var eye = client.player.getEyePosition();
+            var at = new net.minecraft.core.BlockPos(net.minecraft.util.Mth.floor(eye.x),
+                net.minecraft.util.Mth.floor(eye.y), net.minecraft.util.Mth.floor(eye.z));
+            float brightness = client.level != null && client.level.hasChunkAt(at)
+                ? ForgeWorldAdapter.eyeBrightness(client.level, client.level.getMaxLocalRawBrightness(at)) : Float.NaN;
+            client.gui.vignetteBrightness = arrivalVignette(brightness);
+            Nexus.bridge().diagnostics.put("zoneArrivalVignette", client.gui.vignetteBrightness);
+            Nexus.bridge().diagnostics.put("zoneArrivalFovModifier", modifier);
+        }
         ZoneCameraClient.begin(client);
+        if (activeFrame) return level ? 1 : 0;
+        var frame = ZoneCameraClient.renderFrame();
+        var view = frame == null ? null : frame.camera;
+        int revision=layer(false);
+        boolean menu = revision != 0 && !ZoneScreenWire.isUseHud(revision);
+        boolean draw = (level || menu) && view != null && view != renderedPeerView
+            && (ZoneFrameSync.drawsHiddenWorld(sync.decision(), config.gpuBackend()) || menu && config.gpu())
+            && geometry != null && geometry.viewWidth() == view.width && geometry.viewHeight() == view.height;
+        boolean hotbar = level && HOTBAR.due() && client.screen == null && client.player != null;
+        if (draw) renderingPeerView = view;
+        hudOnly = level && !draw && config.gpu() && ZoneScreenWire.isUseHud(revision);
+        if (draw || hotbar || hudOnly) return 1;
+        return menu ? 0 : -1;
+    }
+
+    /** Keep native HUD callbacks live even when there is no new scene for the observer. */
+    public static boolean drawLevel(boolean nativeLevel) {
+        if (nativeLevel && hudOnly) {
+            com.nobodiiiii.nexus.bridge.RuntimeDiagnostics.Count.BLOCK_USE_HUD_ONLY.hit();
+            return false;
+        }
+        return nativeLevel;
+    }
+
+    public static void endRender() {
+        hudOnly = false;
+        if (renderingPeerView != null && renderedWorld != null && renderedWorld.camera == renderingPeerView) {
+            renderedPeerView = renderingPeerView;
+            hiddenDraws++;
+        }
+        renderingPeerView = null;
+        ZoneCameraClient.end();
+    }
+
+    static float arrivalVignette(float brightness) {
+        return Float.isFinite(brightness) ? Math.max(0, Math.min(1, 1 - brightness)) : 0;
+    }
+
+    static boolean paintHotbar() {
+        var client = Minecraft.getInstance();
+        return activeFrame && client.screen == null && !client.options.hideGui
+            && ZoneInventorySwitch.remoteSelected() && HOTBAR.paint(client.getMainRenderTarget().frameBufferId);
+    }
+
+    static void captureHotbar(Runnable draw) {
+        if (!Features.LEGACY_INVENTORY) return;
+        var client = Minecraft.getInstance();
+        if (!HOTBAR.due() || client.player == null || client.screen != null || !WorldAccess.zoneObserver()) return;
+        var target = client.getMainRenderTarget();
+        if (!HOTBAR.begin(target.viewWidth, target.viewHeight, target.isStencilEnabled(),
+                () -> target.frameBufferId, id -> target.frameBufferId = id)) return;
+        boolean complete = false;
         try {
-            if (activeFrame) {
-                renderer.render(partial, time, level);
-                return;
-            }
-            var frame = ZoneCameraClient.renderFrame();
-            var view = frame == null ? null : frame.camera;
-            boolean draw = level && view != null && view != renderedPeerView && drawsHiddenWorld(sync.decision(), config.gpuBackend())
-                && geometry != null && geometry.viewWidth() == view.width && geometry.viewHeight() == view.height;
-            if (draw || ZoneRemoteUi.writing() != 0) {
-                renderer.render(draw ? view.partialTick : partial, time, draw);
-                if (draw && renderedWorld != null && renderedWorld.camera == view) {
-                    renderedPeerView = view;
-                    hiddenDraws++;
-                }
-            }
+            draw.run();
+            complete = true;
+            Nexus.bridge().diagnostics.remove("zoneHotbarError");
         } finally {
-            ZoneCameraClient.end();
+            HOTBAR.end(complete);
         }
     }
 
     public static void beginScreen() {
-        int revision = ZoneRemoteUi.writing();
+        int revision = layer(false);
         var config = attached == null ? null : attached.config();
-        if (revision == 0 || config == null || !config.gpu() || !ZoneRemoteUi.matchesGeometry(config)) return;
+        if (activeFrame || revision == 0 || config == null || !config.gpu() || !matchesLayer(config,revision)) return;
         try {
             if (writingScreen == null) writingScreen = new ZoneOverlayPass();
             writingScreen.startScreen(Minecraft.getInstance().getMainRenderTarget());
@@ -298,23 +425,41 @@ public final class ZoneFramePresenter {
     public static void endScreen() { if (writingScreen != null) writingScreen.restore(); }
 
     public static void limit(int fps) {
+        if (shouldLimit()) RenderSystem.limitDisplayFPS(fps);
+    }
+
+    public static boolean shouldLimit() {
         var sync = attached;
-        if (sync == null || sync.ownsAuthority(sync.config()) || sync.config() == null && !AutoRuntime.managed())
-            RenderSystem.limitDisplayFPS(fps);
+        // A skipped landing frame did not consume a display interval.
+        if (!swap && receivingHandoff() && renderedWorld != null && renderedWorld.camera != null) return false;
+        return sync == null || sync.ownsAuthority(sync.config()) || sync.config() == null && !AutoRuntime.managed();
     }
 
     public static void present(RenderTarget target, int width, int height) {
+        if (prepareBlit(target, width, height)) target.blitToScreen(width, height);
+    }
+
+    public static boolean prepareBlit(int width, int height) {
+        return prepareBlit(Minecraft.getInstance().getMainRenderTarget(), width, height);
+    }
+
+    private static boolean prepareBlit(RenderTarget target, int width, int height) {
         swap = readyToRaise = false;
+        landing = null;
         var sync = attached;
         var config = sync == null ? null : sync.config();
-        int revision = activeFrame ? ZoneRemoteUi.reading() : ZoneRemoteUi.writing();
+        // Screen overlays have a separate lane and cannot certify the underlying world.
+        boolean composited = pending != null && pending.lane.equals("hybrid");
+        boolean warped = composited && pending.source.equals("warped");
+        if (warped && !ZoneRenderCapture.warpCurrent(sync, config)) return false;
+        int revision=layer(activeFrame);
         if (revision != 0 && config != null && config.gpu()) {
             try {
                 if (screenFrames == null || !screenFrames.matches(config, revision)) {
                     if (screenFrames != null) screenFrames.close();
                     screenFrames = new ScreenFrames(config, revision);
                 }
-                if (ZoneRemoteUi.matchesGeometry(config)) {
+                if (matchesLayer(config,revision)) {
                     if (activeFrame) screenFrames.draw(target);
                     else if (renderedScreen == revision && writingScreen != null) screenFrames.capture(writingScreen);
                 }
@@ -325,40 +470,88 @@ public final class ZoneFramePresenter {
             screenFrames.close();
             screenFrames = null;
         }
-        if (!activeFrame || incompleteScene) return;
+        if (!activeFrame || incompleteScene) return false;
         if (config != null) {
             var world = renderedWorld;
-            readyToRaise = world != null && world.presents() && world.camera != null && config.matches(world.camera)
-                && Minecraft.getInstance().getOverlay() == null && ZoneNativeInput.readyToPresent(config.epoch());
-            if (windowHandoff != null && !windowHandoff.front() && !readyToRaise) return;
-            if (WorldAccess.zoneObserver()) return;
-            if (WorldAccess.zoneBoundaryBlocked() && !canPresentDuringEdit(config, world)) return;
-            if (revision != 0 && config.gpu() && (pending == null || !pending.lane.equals("screen"))) {
-                missingReason = "screen_waiting_for_current_geometry";
-                return;
+            if (!sync.ownsAuthority(config) || WorldAccess.zoneObserver()) return false;
+            if (layoutCover && !sync.peerConnected()) return false;
+            if (world != null && (world.playerEpoch != config.epoch() || !config.sameTransport(renderConfig))) return false;
+            // A cell commit can land between begin(), camera publication and the final blit.
+            // Never flash the local-only frame if publication rejected its outdated layout.
+            if (supersededCells(config, world) || world != null && config.layoutRevision() != renderConfig.layoutRevision()) {
+                if (!layoutCover && (!composited || warped || !sync.peerConnected())) return false;
+                coverLayout();
+            }
+            boolean receiving = receivingHandoff();
+            boolean landingReady = !receiving || world != null && ZoneSectionVisibility.landingReady(Minecraft.getInstance(), world);
+            var issue = warped || layoutCover ? "waiting_for_handoff_scene" : handoffIssue(config, world, landingReady, composited);
+            readyToRaise = issue == null && Minecraft.getInstance().getOverlay() == null && ZoneNativeInput.readyToPresent(config.epoch());
+            if ((receiving || ZoneNativeInput.waitingForArrival(config.epoch())) && !readyToRaise) {
+                if (issue != null) compositeStatus("held", issue);
+                return false;
+            }
+            if (WorldAccess.zoneRenderBlocked() && !canPresentDuringEdit(config, world)) return false;
+            if (revision != 0 && !ZoneScreenWire.isUseHud(revision) && config.gpu()) {
+                boolean drawn = pending != null && pending.lane.equals("screen");
+                if (!drawn) {
+                    if (windowHandoff != null && windowHandoff.front() && sync.peerConnected() && matchesLayer(config,revision))
+                        ZoneRemoteUi.painted(config,revision,false);
+                    missingReason = "screen_waiting_for_current_geometry";
+                    return false;
+                }
             }
             if (pending == null && readyToRaise)
                 pending = new Presentation(config.epoch(), config.layout().resourceEpoch, world.camera.cameraSampleId,
                     "native", "native", "native");
-        } else if (sync != null && AutoRuntime.managed()) return;
+        } else if (sync != null && AutoRuntime.managed()) return false;
         if (presentDiagnostics != null) presentDiagnostics.accept(target);
-        target.blitToScreen(width, height);
+        if (readyToRaise && receivingHandoff() && Minecraft.getInstance().getWindow().isFullscreen())
+            landing = new ZoneLandingFrame(target.frameBufferId, target.getColorTextureId(), width, height);
         swap = true;
+        return true;
     }
 
     public static void swap(Window window) {
+        scheduleSwap();
+        if (allowWindowUpdate()) window.updateDisplay();
+        afterSwap(window);
+    }
+
+    // Only the scheduled update may be held. Native fullscreen changes can call
+    // Window.updateDisplay again and must not inherit a previous frame's decision.
+    public static void scheduleSwap() {
+        // A cover swap cannot count as a presented game frame or authorize a focus transfer.
+        boolean cover = !swap && blocksInput() && !receivingHandoff() && windowHandoff.cover(geometry, true);
+        if (!swap && missingPair && activeFrame
+                && windowHandoff != null && windowHandoff.front() && attached != null && attached.ownsAuthority(attached.config()))
+            cover = ZoneRenderCapture.showWait(geometry);
+        skipNextSwap = !swap && !cover;
+        if (swap && windowHandoff != null) windowHandoff.beforeSwap(renderConfig, geometry, landing);
+    }
+
+    public static boolean allowWindowUpdate() {
+        if (!skipNextSwap) return true;
+        skipNextSwap = false;
+        glfwPollEvents();
+        RenderSystem.replayQueue();
+        ModernPlatform.resetMesh();
+        return false;
+    }
+
+    public static void afterSwap(Window window) {
         var frame = pending;
         pending = null;
         var client = Minecraft.getInstance();
-        if (swap) window.updateDisplay();
-        else {
-            glfwPollEvents();
-            RenderSystem.replayQueue();
-            Tesselator.getInstance().getBuilder().clear();
-        }
         ZoneInputRouter.polled();
-        if (nativeLoaded && attached != null)
-            windowHandoff.update(client, attached.config(), geometry, swap && readyToRaise);
+        var arriving = landing;
+        landing = null;
+        if (nativeLoaded && attached != null) {
+            var current = attached.config();
+            boolean complete = swap && readyToRaise && current != null
+                && current.sameTransport(renderConfig) && current.layoutRevision() == renderConfig.layoutRevision()
+                && current.matches(renderedWorld.camera);
+            windowHandoff.update(current, geometry, complete, arriving);
+        }
         if (!swap || windowHandoff != null && !windowHandoff.front()) {
             if (windowHandoff != null && windowHandoff.front()) {
                 Nexus.bridge().diagnostics.put("zonePresentedSource", displayed == null ? "missing" : "held");
@@ -371,15 +564,25 @@ public final class ZoneFramePresenter {
             return;
         }
         if (swapDiagnostics != null) swapDiagnostics.accept(true);
+        if (frame != null && frame.lane.equals("screen") && attached != null && renderConfig != null
+                && attached.ownsAuthority(renderConfig) && attached.peerConnected()) {
+            int revision = ZoneRemoteUi.reading();
+            if (revision != 0 && ZoneScreenWire.matches(frame.sample,revision))
+                ZoneRemoteUi.painted(renderConfig,revision,true);
+        }
         displayed = frame;
         if (frame == null) return;
+        if (frame.lane.equals("hybrid") && renderedWorld != null) ZoneRenderCapture.swapped(renderedWorld.camera);
+        if (attached != null && renderedWorld != null && renderedWorld.camera != null && !frame.lane.equals("screen"))
+            attached.displayedFov(frame.epoch, ZoneCameraClient.viewModifier(client.gameRenderer, renderedWorld.camera.partialTick));
         Nexus.bridge().diagnostics.put("zonePresentedBackend", frame.backend);
         Nexus.bridge().diagnostics.put("zonePresentedEpoch", frame.epoch);
         Nexus.bridge().diagnostics.put("zonePresentedSample", frame.sample);
         Nexus.bridge().diagnostics.put("zonePresentedSource", frame.source);
         if (missingReason == null) Nexus.bridge().diagnostics.remove("zonePresentationMiss");
         else Nexus.bridge().diagnostics.put("zonePresentationMiss", missingReason);
-        if (frame.lane.equals("screen") || displayedEpoch == frame.epoch || attached == null || attached.timeline() == null) return;
+        if (frame.lane.equals("screen") || frame.source.equals("warped")
+                || displayedEpoch == frame.epoch || attached == null || attached.timeline() == null) return;
         displayedEpoch = frame.epoch;
         Backend backend = "EXT".equals(frame.backend) ? Backend.EXT : "WGL".equals(frame.backend) ? Backend.WGL : null;
         attached.timeline().recordFrame(ZoneTelemetry.Event.DISPLAYED, ZoneTelemetry.Clock.local(),
@@ -387,8 +590,19 @@ public final class ZoneFramePresenter {
     }
 
     static boolean submit(Lane lane, Stamp stamp, Area area, ColorSpace color, int... fbos) {
-        if (gpu == null || !gpu.submit(lane, stamp, area, color, fbos, stamp.width(), stamp.height())) return false;
-        bytes += area.bytes(fbos.length);
+        if (gpu == null) return false;
+        // Only the isolated, restored screen target can relinquish its color texture.
+        var exchange = lane == Lane.FINAL && writingScreen != null && fbos.length == 1
+            && fbos[0] != 0 && fbos[0] == writingScreen.nativeFramebuffer(stamp.width(), stamp.height())
+            ? writingScreen : null;
+        if (!gpu.submit(lane, stamp, area, color, fbos, stamp.width(), stamp.height(), exchange)) return false;
+        bytes += lane.payloadBytes(area);
+        return true;
+    }
+
+    static boolean submitScene(Stamp stamp, Area area, ColorSpace color, ZoneOpaquePass source, int... fbos) {
+        if (gpu == null || !gpu.submit(Lane.SCENE, stamp, area, color, fbos, stamp.width(), stamp.height(), source)) return false;
+        bytes += Lane.SCENE.payloadBytes(area);
         return true;
     }
 
@@ -396,29 +610,30 @@ public final class ZoneFramePresenter {
 
     public static void shutdown(Minecraft client) {
         PACER.stop();
-        var sync = ZoneLocalSession.frames();
+        var sync = ZoneRenderSession.frames();
         if (sync != null) sync.close();
         ZoneLocalSession.shutdown();
         ZoneCameraClient.detach();
         // The whole process is closing. Do not flash a parked client on the desktop.
+        if (windowHandoff != null) windowHandoff.releaseCover();
         windowHandoff = null;
         detach(client);
         destroyReleasedWorkers(true);
     }
 
     static void restoreWindow(Minecraft client) {
-        if (windowHandoff != null) windowHandoff.restore(client.getWindow().getWindow());
+        if (windowHandoff != null) windowHandoff.restore();
     }
 
     private static void detach(Minecraft client) {
         restoreWindow(client);
-        ZoneRenderCapture.releaseRetained();
-        if (attached != null) {
-            attached.attachGpu(null);
-            ZoneRemoteUi.detach(client);
-        }
+        if (windowHandoff != null) windowHandoff.releaseCover();
+        HOTBAR.close();
+        ZoneRenderCapture.closeCompositor();
+        if (attached != null) attached.attachGpu(null);
         attached = null;
         windowHandoff = null;
+        renderConfig = null;
         displayedEpoch = -1;
         pending = displayed = null;
         nextGpuDiagnostic = 0;
@@ -469,14 +684,14 @@ public final class ZoneFramePresenter {
                 // A device/driver fault must not block Minecraft.close indefinitely. Never destroy
                 // a context still current on a worker. All workers share one shutdown deadline.
                 if (!released(worker.released(), deadline)) {
-                    System.err.println("[Epoch Nexus] 退出时等待离屏 GPU 上下文释放超时");
+                    NexusLog.ERROR.log("退出时等待离屏 GPU 上下文释放超时");
                     continue;
                 }
             } catch (InterruptedException stop) {
                 Thread.currentThread().interrupt();
                 return;
             } catch (ExecutionException | java.util.concurrent.CancellationException failed) {
-                System.err.println("[Epoch Nexus] 离屏 GPU 上下文释放失败 " + failed);
+                NexusLog.ERROR.log("离屏 GPU 上下文释放失败 " + failed);
                 workers.remove();
                 continue;
             }
@@ -509,17 +724,23 @@ public final class ZoneFramePresenter {
             int fbo = source.nativeFramebuffer(area.width(), area.height());
             if (fbo == 0) return;
             Stamp stamp = config.uiStamp(ZoneScreenWire.sample(revision, ++sequence));
-            if (submit(Lane.FINAL, stamp, area, ColorSpace.LINEAR, fbo))
-                Nexus.bridge().diagnostics.put("zoneUiCaptured", stamp.cameraSampleId());
+            boolean submitted = submit(Lane.FINAL, stamp, area, ColorSpace.LINEAR, fbo);
+            if (ZoneScreenWire.isUseHud(revision)) ZoneRenderSession.hudCapture(submitted,stamp.cameraSampleId());
+            else if (submitted) Nexus.bridge().diagnostics.put("zoneUiCaptured", stamp.cameraSampleId());
         }
 
         void draw(RenderTarget target) {
             var bridge = transport();
             if (bridge == null) return;
             var current = config.uiStamp(ZoneScreenWire.sample(revision, 1));
-            try (var image = bridge.acquireLatest(Lane.FINAL, current, id -> ZoneScreenWire.matches(id, revision))) {
+            try (var image = bridge.acquireOverlay(current, revision)) {
                 if (image == null || !display.paintScreenTexture(image.texture(0), area.width(), area.height(), target)) return;
                 Stamp stamp = image.stamp();
+                if (ZoneScreenWire.isUseHud(revision)) {
+                    // A transparent interaction hint is not a Screen or a complete world frame.
+                    Nexus.bridge().diagnostics.put("zoneUseHudPresented",stamp.cameraSampleId());
+                    return;
+                }
                 String source = stamp.equals(lastDrawn) ? "reused" : "new";
                 lastDrawn = stamp;
                 String backend = config.backendName();

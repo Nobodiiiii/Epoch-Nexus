@@ -40,7 +40,7 @@ final class NativeArchaeology {
         ItemStack item = ItemStack.of(stack.copy());
         Block block = Block.byItem(item.getItem());
         if (!(block instanceof BrushableBlock) || !id.equals(BuiltInRegistries.BLOCK.getKey(block).toString())
-                || !NativeStates.itemEnabled(item, destination.level()))
+                || !ForgeWorldAdapter.itemEnabled(item, destination.level()))
             throw new IOException("Target lacks the stock brushable block item");
         if (stack.contains("tag") && !stack.contains("tag", Tag.TAG_COMPOUND))
             throw new IOException("Invalid brushable block item tag");

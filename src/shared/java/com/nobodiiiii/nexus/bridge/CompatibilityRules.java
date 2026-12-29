@@ -8,7 +8,7 @@ import java.security.MessageDigest;
 import java.util.*;
 import java.util.concurrent.*;
 
-/** Immutable, fail-closed rule set. Only explicitly equivalent state migrations are accepted. */
+/** Equivalent projections and opt-in native terrain migrations are published together. */
 public final class CompatibilityRules {
     public interface SchemaLookup { Map<String, Set<String>> schema(String block); }
 
@@ -33,6 +33,7 @@ public final class CompatibilityRules {
         "when", "targetMods", "drop", "rename", "values", "add", "toBlock"));
     private final List<Rule> rules;
     public final String fingerprint;
+    public final MigrationRules migrations;
     private static final ConcurrentMap<String,CompatibilityRules> LOADED = new ConcurrentHashMap<String,CompatibilityRules>();
     private static final ConcurrentMap<String,IOException> FAILED = new ConcurrentHashMap<String,IOException>();
     private static final ConcurrentMap<String,CompletableFuture<CompatibilityRules>> PENDING = new ConcurrentHashMap<String,CompletableFuture<CompatibilityRules>>();
@@ -41,6 +42,10 @@ public final class CompatibilityRules {
             new ThreadPoolExecutor.AbortPolicy());
 
     private CompatibilityRules(List<Rule> input) throws IOException {
+        this(input,new MigrationRuleCompiler(),null);
+    }
+
+    private CompatibilityRules(List<Rule> input, MigrationRuleCompiler compiler, CompatibilityRules builtin) throws IOException {
         List<Rule> copy = new ArrayList<Rule>();
         Set<String> ids = new HashSet<String>();
         for (Rule original : input) {
@@ -73,6 +78,7 @@ public final class CompatibilityRules {
             for (byte b : digest) hash.append(String.format(Locale.ROOT, "%02x", b & 255));
             fingerprint = hash.toString();
         } catch (Exception error) { throw new IOException(error); }
+        migrations = compiler.finish(builtin == null ? this : builtin);
     }
 
     public static CompatibilityRules of(List<Rule> rules) throws IOException { return new CompatibilityRules(rules); }
@@ -106,9 +112,11 @@ public final class CompatibilityRules {
     private static CompatibilityRules reload(Path directory, boolean force) throws IOException {
         final String key = directory.toAbsolutePath().normalize().toString();
         CompletableFuture<CompatibilityRules> created = new CompletableFuture<CompatibilityRules>();
-        CompletableFuture<CompatibilityRules> pending = PENDING.putIfAbsent(key, created);
-        if (pending == null) {
-            pending = created;
+        // complete() may wake a caller before the worker's conditional remove.
+        // Only share work still in progress, never a previous success or failure.
+        CompletableFuture<CompatibilityRules> pending = PENDING.compute(key,
+                (ignored, running) -> running == null || running.isDone() ? created : running);
+        if (pending == created) {
             try { RELOADS.execute(() -> {
                 try {
                     CompatibilityRules loaded = force ? null : LOADED.get(key);
@@ -128,9 +136,11 @@ public final class CompatibilityRules {
     }
 
     private static CompatibilityRules loadUncached(Path directory) throws IOException {
-        List<Rule> rules = new ArrayList<Rule>(builtins().rules);
+        CompatibilityRules builtin = builtins();
+        List<Rule> rules = new ArrayList<Rule>(builtin.rules);
+        var compiler = new MigrationRuleCompiler();
         long bytes = 0, deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
-        if (Files.exists(directory)) {
+        if (com.nobodiiiii.nexus.Features.CUSTOM_RULES && Files.exists(directory)) {
             if (!Files.isDirectory(directory)) throw new IOException("Compatibility pack path is not a directory: " + directory);
             List<Path> files = new ArrayList<Path>();
             try (DirectoryStream<Path> paths = Files.newDirectoryStream(directory, "*.json")) {
@@ -142,18 +152,25 @@ public final class CompatibilityRules {
                 bytes += Files.size(path);
                 if (bytes > 8 * 1024 * 1024 || System.nanoTime() >= deadline) throw new IOException("Compatibility pack budget exhausted");
                 if (Files.size(path) > 1024 * 1024) throw new IOException("Compatibility pack exceeds 1 MiB: " + path);
-                try (Reader reader = Files.newBufferedReader(path, StandardCharsets.UTF_8)) { rules.addAll(parse(reader)); }
+                try (Reader reader = Files.newBufferedReader(path, StandardCharsets.UTF_8)) {
+                    var root = MigrationRuleCompiler.read(reader);
+                    if (root.has("schema") && root.get("schema").isJsonPrimitive()
+                            && root.get("schema").getAsJsonPrimitive().isNumber() && "2".equals(root.get("schema").getAsString()))
+                        compiler.add(root);
+                    else rules.addAll(parse(new StringReader(root.toString())));
+                }
                 catch (Exception error) { throw new IOException("Invalid compatibility pack " + path + ": " + error.getMessage(), error); }
             }
         }
         try {
-            for (BlockCompatibilityProvider provider : ServiceLoader.load(BlockCompatibilityProvider.class))
-                rules.addAll(provider.rules());
+            if (com.nobodiiiii.nexus.Features.CUSTOM_RULES)
+                for (BlockCompatibilityProvider provider : ServiceLoader.load(BlockCompatibilityProvider.class))
+                    rules.addAll(provider.rules());
         } catch (ServiceConfigurationError | RuntimeException error) {
             throw new IOException("Cannot load block compatibility provider", error);
         }
         if (rules.size() > 10000) throw new IOException("Too many compatibility rules");
-        return new CompatibilityRules(rules);
+        return new CompatibilityRules(rules,compiler,builtin);
     }
 
     public static List<Rule> parse(Reader reader) throws IOException {
@@ -234,6 +251,8 @@ public final class CompatibilityRules {
     public Map<String, Object> description() {
         Map<String, Object> result = new LinkedHashMap<String, Object>();
         result.put("sha256", fingerprint);
+        result.put("migrationSha256", migrations.fingerprint());
+        result.put("migrationPacks", migrations.packs());
         List<String> ids = new ArrayList<String>();
         for (Rule rule : rules) ids.add(rule.id);
         result.put("rules", ids);
@@ -275,8 +294,10 @@ public final class CompatibilityRules {
             if (rule.priority > priority) { candidates.clear(); priority = rule.priority; }
             candidates.add(rule);
         }
-        if (candidates.isEmpty()) return nativeMiss
-                ? BlockStateCompatibility.unresolved(input.block, "native_state_unavailable") : exact;
+        if (candidates.isEmpty()) {
+            if (nativeMiss) return dryState(input,schema);
+            return exact;
+        }
         List<String> applied = new ArrayList<String>();
         for (Rule rule : candidates) applied.add(rule.id);
         if (candidates.size() > 1) return BlockStateCompatibility.failure(input.block, input.properties, "rule_conflict", null, null, applied);
@@ -299,5 +320,23 @@ public final class CompatibilityRules {
             output.put(entry.getKey(), entry.getValue());
         }
         return BlockStateCompatibility.validate(block, output, lookup.schema(block), applied);
+    }
+
+    /** Native captures contain every stored property. A version without waterlogging
+     * can only represent the dry member of the same state family. Never synthesize
+     * any other property, or discard a water source. The receiver still constructs
+     * the result in its own registry before granting ownership. */
+    private static BlockStateCompatibility.Result dryState(CanonicalBlockState input, Map<String,Set<String>> schema) {
+        if (schema != null && input.block.startsWith("minecraft:")) {
+            boolean target = schema.containsKey("waterlogged");
+            if (target ? !input.properties.containsKey("waterlogged") : "false".equals(input.properties.get("waterlogged"))) {
+                var output = new TreeMap<>(input.properties);
+                if (target) output.put("waterlogged","false");
+                else output.remove("waterlogged");
+                if (output.keySet().equals(schema.keySet()))
+                    return BlockStateCompatibility.validate(input.block,output,schema,List.of("epoch_nexus:dry_state"));
+            }
+        }
+        return BlockStateCompatibility.unresolved(input.block, "native_state_unavailable");
     }
 }

@@ -15,7 +15,7 @@ public final class DragonActorState {
     public static final String NATIVE_DEATH = "DragonDeathTime";
     public static final int DEATH_END = 200;
     private static final int HOVERING = 10;
-    private static final List<String> VERSIONS = Arrays.asList("1.7.10", "1.12.2", "1.16.5", "1.18.2", "1.20.1");
+    private static final List<String> VERSIONS = GameVersion.CODECS;
 
     private DragonActorState() {}
 
@@ -28,7 +28,7 @@ public final class DragonActorState {
     }
 
     static boolean nativeDeath(String version) {
-        return "1.18.2".equals(version) || "1.20.1".equals(version);
+        return GameVersion.supports(version, GameVersion.Feature.DRAGON_DEATH);
     }
 
     static String project(WorldObjects.Actor actor, String target, SnbtFields nativeTag) throws IOException {

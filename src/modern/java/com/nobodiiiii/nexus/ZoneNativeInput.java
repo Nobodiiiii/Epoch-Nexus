@@ -60,15 +60,19 @@ final class ZoneNativeInput {
     private static final ZoneHeldKeys heldKeys = new ZoneHeldKeys();
     private static long epoch = -1, sequence = -1;
     private static ZoneWindowHandoff.Held inherited;
-    private static Options inheritedOptions;
+    private static final ZoneWindowHandoff.Movement<KeyMapping> movementKeys =
+        new ZoneWindowHandoff.Movement<>(ZoneInputRouter::movementDown, ZoneHeldKeys::setDown);
     private static volatile long awaitingArrival = -1;
+    private static long restoreFovEpoch = -1;
     private static Arrival arrival;
     private static boolean physical, focusedOwner, clearMining, mouseTracked;
     private static double mouseX, mouseY;
-    private static volatile boolean crossingPending;
+    private static volatile boolean crossingPending, awaitingFocus;
 
     static synchronized void arm(String scope, long playerEpoch, long lastInput) {
         epoch = playerEpoch;
+        awaitingFocus = false;
+        restoreFovEpoch = -1;
         sequence = lastInput;
         physical = false;
         mouseTracked = false;
@@ -78,6 +82,8 @@ final class ZoneNativeInput {
     static synchronized void stop() {
         if (epoch > 0) clearMiningForHandoff();
         epoch = sequence = -1;
+        awaitingFocus = false;
+        restoreFovEpoch = -1;
         physical = false;
         mouseTracked = false;
         crossingPending = false;
@@ -109,56 +115,47 @@ final class ZoneNativeInput {
         }
     }
 
-    static boolean holdLocalTick() { return awaitingArrival > 0 || crossingPending; }
+    static boolean holdLocalTick() { return ZoneEntry.waiting() || awaitingArrival > 0 || crossingPending || awaitingFocus; }
 
     static boolean waitingForArrival(long playerEpoch) { return awaitingArrival == playerEpoch; }
 
     static synchronized void clearHeld() {
         heldKeys.clear();
-        if (inheritedOptions != null) {
-            var bindings = ZoneHeldKeys.movement(inheritedOptions);
-            for (int i = 0; i < bindings.size(); i++)
-                if ((inherited.mask() & (1 << i)) != 0) ZoneHeldKeys.setDown(bindings.get(i), false);
-        }
+        movementKeys.clear();
         inherited = null;
-        inheritedOptions = null;
     }
 
-    static synchronized void acceptHeld(ZoneWindowHandoff.Held held) { inherited = held; }
+    static synchronized void acceptHeld(ZoneWindowHandoff.Held held) {
+        inherited = held;
+        awaitingFocus = false;
+    }
 
-    static synchronized void preparePresentation(Minecraft client, long playerEpoch) {
+    static synchronized boolean preparePresentation(Minecraft client, long playerEpoch) {
         if (awaitingArrival == playerEpoch && epoch == playerEpoch && !WorldAccess.zoneObserver()
             && !WorldAccess.zoneBoundaryBlocked() && !Nexus.audioHeld() && !client.isPaused())
-            applyArrival(client.player, client.options, true, false, ZoneHeldKeys::physicallyDown);
+            applyArrival(client.player, client.options, true, false, ZoneHeldKeys::localDown);
+        // Arrival can run here or at tick START. Seed the renderer once, before either world uses this view.
+        if (restoreFovEpoch != playerEpoch || client.player == null || !restored(playerEpoch)) return false;
+        restoreFovEpoch = -1;
+        return true;
     }
 
     static synchronized boolean readyToPresent(long playerEpoch) {
+        return restoreFovEpoch != playerEpoch && restored(playerEpoch);
+    }
+
+    private static boolean restored(long playerEpoch) {
         return epoch == playerEpoch && awaitingArrival < 1 && !WorldAccess.zoneObserver();
     }
 
     private static void advanceInherited(Minecraft client) {
-        if (inherited == null) return;
-        boolean first = inheritedOptions == null;
-        var options = client.options;
-        inheritedOptions = options;
-        var scans = new java.util.ArrayList<>(inherited.scans());
-        var bindings = ZoneHeldKeys.movement(options);
-        int mask = inherited.mask();
-        for (int i = 0; i < scans.size(); i++) {
-            int scan = scans.get(i);
-            if (scan == 0) continue;
-            var binding = bindings.get(i);
-            boolean down = ZoneInputRouter.movementDown(binding, scan);
-            ZoneHeldKeys.setDown(binding, down);
-            if (down) physical = true;
-            else {
-                scans.set(i, 0);
-                mask &= ~(1 << i);
-            }
-        }
-        if (first && mask != 0 && client.player != null) ZonePlayerKinematics.primeInput(client.player.input, options);
-        inherited = mask == 0 ? null : new ZoneWindowHandoff.Held(mask, scans);
-        if (inherited == null) inheritedOptions = null;
+        if (inherited != null) {
+            movementKeys.begin(inherited, ZoneHeldKeys.movement(client.options));
+            inherited = null;
+            if (movementKeys.active() && client.player != null)
+                ZonePlayerKinematics.primeInput(client.player.input, client.options);
+        } else if (movementKeys.active()) movementKeys.check();
+        physical |= movementKeys.active();
     }
 
     static synchronized void resetMouseTracking() { mouseTracked = false; }
@@ -168,9 +165,18 @@ final class ZoneNativeInput {
         physical = mouseTracked = false;
     }
 
+    static synchronized void resumeMovement(Minecraft client) {
+        if (epoch < 1 || holdLocalTick() || !hasInput(client) || !ZoneInputRouter.playFocused(client)) return;
+        heldKeys.begin(ZoneHeldKeys.movement(client.options), key ->
+            ZoneInputRouter.movementKey(client.options, key) && ZoneHeldKeys.physicallyDown(key));
+        ZonePlayerKinematics.primeInput(client.player.input, client.options);
+        physical |= heldKeys.active();
+    }
+
     static synchronized void key(int key, int scan, int action) {
         ZoneHeldKeys.observe(scan, action);
         if (action == org.lwjgl.glfw.GLFW.GLFW_RELEASE) {
+            if (scan > 0) movementKeys.release(scan);
             heldKeys.release(InputConstants.getKey(key, scan));
             if (scan > 0) heldKeys.release(InputConstants.Type.SCANCODE.getOrCreate(scan));
         }
@@ -186,6 +192,10 @@ final class ZoneNativeInput {
     static void pending(boolean pending) { crossingPending = pending; }
     static boolean pending() { return holdLocalTick(); }
     static synchronized long playerEpoch() { return epoch; }
+    static synchronized long switchInput(long expected) {
+        if (epoch != expected || crossingPending || awaitingArrival > 0 || awaitingFocus) return -1;
+        return sequence = Math.addExact(Math.max(sequence, 0), 1);
+    }
     static synchronized void clearMiningForHandoff() { clearMining = true; }
 
     static synchronized void edge() {
@@ -194,7 +204,7 @@ final class ZoneNativeInput {
     }
 
     private static boolean hasInput(Minecraft client) {
-        return client.isWindowActive() && !ZoneInputRouter.blocked() && ZoneLocalSession.ownsNativePlayer();
+        return client.isWindowActive() && ZoneInputRouter.movementAllowed() && ZoneLocalSession.ownsNativePlayer();
     }
 
     private static boolean movement(Input input) {
@@ -202,6 +212,7 @@ final class ZoneNativeInput {
     }
 
     static synchronized void update(Minecraft client, boolean held) {
+        if (awaitingFocus && !ZoneFramePresenter.receivingHandoff()) awaitingFocus = false;
         if (clearMining) {
             ZoneClientMining.clear(client);
             clearMining = false;
@@ -214,21 +225,22 @@ final class ZoneNativeInput {
         boolean owner = epoch > 0 && ZoneLocalSession.ownsNativePlayer() && !held && !crossingPending;
         boolean owns = owner && hasInput(client);
         // The teleport and motion are applied before the first presented frame, even while the old window has focus.
-        applyArrival(client.player, client.options, owner && !client.isPaused(), owns && client.screen == null, ZoneHeldKeys::physicallyDown);
+        applyArrival(client.player, client.options, owner && !client.isPaused(), owns && client.screen == null, ZoneHeldKeys::localDown);
         if (!owns) {
             mouseTracked = false;
             if (focusedOwner || !owner || client.screen != null) clearHeld();
             if (focusedOwner) KeyMapping.releaseAll();
             if (client.mouseHandler.isMouseGrabbed() && (client.screen != null || !client.isWindowActive() || !ZoneLocalSession.live()))
                 client.mouseHandler.releaseMouse();
-        } else if (!focusedOwner && client.screen == null && client.player != null && client.isWindowActive()) {
+        } else if (!focusedOwner && client.screen == null && client.player != null && client.isWindowActive()
+                && !client.mouseHandler.isMouseGrabbed()) {
             client.mouseHandler.grabMouse();
         }
         focusedOwner = owns;
         if (owns && client.screen == null && !client.isPaused()) {
             heldKeys.check(ZoneHeldKeys::physicallyDown);
             advanceInherited(client);
-        } else if (heldKeys.active() || inheritedOptions != null) clearHeld();
+        } else if (heldKeys.active() || movementKeys.active()) clearHeld();
     }
 
     static synchronized void applyArrival(LocalPlayer player, Options options, boolean ready, boolean gameplay,
@@ -239,6 +251,10 @@ final class ZoneNativeInput {
             physical |= heldKeys.active();
         }
         ZonePlayerKinematics.restoreLocal(player, arrival.motion(), options);
+        // A background KeyboardInput.tick with no keys would cancel sprint and damp the
+        // restored velocity before the first interactive frame. Rendering can already run.
+        awaitingFocus = !gameplay && ZoneFramePresenter.receivingHandoff();
+        restoreFovEpoch = epoch;
         cancelArrival();
     }
 
@@ -248,18 +264,18 @@ final class ZoneNativeInput {
     }
 
     static synchronized void checkHeldContext(Minecraft client, boolean held) {
-        if (!heldKeys.active() && inherited == null) return;
+        if (!heldKeys.active() && !movementKeys.active() && inherited == null) return;
         boolean gameplay = !held && !crossingPending && epoch > 0 && !WorldAccess.zoneObserver() && client.screen == null
             && !client.isPaused() && hasInput(client);
         if (gameplay) {
             heldKeys.check(ZoneHeldKeys::physicallyDown);
             advanceInherited(client);
-        } else if (inheritedOptions != null || heldKeys.active()) clearHeld();
+        } else if (movementKeys.active() || heldKeys.active()) clearHeld();
     }
 
     static synchronized Marker sample(Minecraft client, boolean held) {
         if (epoch < 1 || client.player == null || client.getConnection() == null || client.screen != null || client.isPaused()
-            || held || awaitingArrival > 0 || WorldAccess.zoneObserver() || !hasInput(client)) {
+            || held || awaitingArrival > 0 || awaitingFocus || WorldAccess.zoneObserver() || !hasInput(client)) {
             physical = false;
             mouseTracked = false;
             return null;

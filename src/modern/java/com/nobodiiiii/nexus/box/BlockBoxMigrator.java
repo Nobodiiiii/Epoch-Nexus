@@ -1,48 +1,101 @@
 package com.nobodiiiii.nexus.box;
 
-import com.nobodiiiii.nexus.runtime.AtomicFiles;
+import com.nobodiiiii.nexus.ModernPlatform;
+import com.nobodiiiii.nexus.MovingPlots;
+import com.nobodiiiii.nexus.bridge.NativeField;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.level.BlockEventData;
+import net.minecraft.world.level.Level;
+
+import static com.nobodiiiii.nexus.box.BoxMigration.migration;
 import com.nobodiiiii.nexus.zone.ZoneBounds;
 import net.minecraft.core.BlockPos;
 import net.minecraft.nbt.CompoundTag;
-import net.minecraft.nbt.ListTag;
 import net.minecraft.nbt.NbtIo;
-import net.minecraft.nbt.NbtUtils;
+import net.minecraft.nbt.Tag;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.level.block.Block;
-import net.minecraft.world.level.block.LeavesBlock;
-import net.minecraft.world.level.block.entity.BlockEntity;
+import com.nobodiiiii.nexus.NativeTerrainRegistry;
+import com.nobodiiiii.nexus.bridge.CompatibilityRules;
+import com.nobodiiiii.nexus.bridge.CanonicalBlockState;
+import com.nobodiiiii.nexus.bridge.MigrationRules;
+import com.nobodiiiii.nexus.Nexus;
 import net.minecraft.world.level.block.state.BlockState;
-import net.minecraft.world.level.block.state.properties.Property;
-import net.minecraftforge.registries.ForgeRegistries;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
-import java.util.ArrayList;
-import java.util.HexFormat;
-import java.util.List;
+import com.nobodiiiii.nexus.TerrainTickPositions;
 
-/** One-shot copy. The source stays frozen and intact until the destination forces its native save. */
+/** One-shot copy. The source stays frozen and intact until the destination confirms the import. */
 public final class BlockBoxMigrator {
-    private static final int FLAGS = Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE | Block.UPDATE_SUPPRESS_DROPS;
-    private static final int MAX_TRANSFER_BYTES = 64 << 20;
+    static final int FLAGS = Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE | Block.UPDATE_SUPPRESS_DROPS;
     private BlockBoxMigrator() {}
 
-    public static List<BlockPos> positions(ZoneBounds box) {
-        if (!box.isBlockBox()) throw new IllegalArgumentException("原生搬迁需要 BLOCK_BOX");
-        var positions = new ArrayList<BlockPos>();
-        for (var part : box.parts()) append(positions, part);
-        return positions;
+    static final class Events {
+        static final java.lang.reflect.Field QUEUE = NativeField.find("block events", ServerLevel.class,"blockEvents","f_8556_");
+        static final java.lang.reflect.Field DEFERRED = NativeField.find("deferred block events", ServerLevel.class,
+            "blockEventsToReschedule","f_184048_");
+
+        static boolean pending(ServerLevel level, BlockPos pos) {
+            try {
+                return contains(QUEUE.get(level),pos) || contains(DEFERRED.get(level),pos);
+            } catch (IllegalAccessException error) {
+                throw new IllegalStateException("Cannot inspect pending native block events",error);
+            }
+        }
+
+        private static boolean contains(Object events, BlockPos pos) {
+            for (Object event : (Iterable<?>)events)
+                if (((BlockEventData)event).pos().equals(pos)) return true;
+            return false;
+        }
     }
 
-    private static void append(List<BlockPos> positions, ZoneBounds box) {
-        for (int y = box.minY; y < box.maxY; y++)
-            for (int z = box.minZ; z < box.maxZ; z++)
-                for (int x = box.minX; x < box.maxX; x++) positions.add(new BlockPos(x, y, z));
+    private static void checkEvents(BlockBoxWorldStore.Session side) throws IOException {
+        var manifest = side.manifest();
+        if (!manifest.transferBounds().takesMaterials()) return;
+        PendingBlockEvents.check(side.level(),Events.QUEUE,BlockEventData.class,e -> e.pos().asLong(),manifest);
+        PendingBlockEvents.check(side.level(),Events.DEFERRED,BlockEventData.class,e -> e.pos().asLong(),manifest);
+    }
+
+    public static MigrationGrid.Positions<BlockPos> positions(ZoneBounds box) {
+        return BoxMigration.positions(box, BlockPos::new);
+    }
+
+    private static MigrationGrid.Positions<BlockPos> positions(BlockBoxWorldStore.Session session) {
+        return BoxMigration.volume(session).positions(BlockPos::new);
+    }
+
+    /** Called only after the target receipt, never on mount or preview. */
+    private static void discardLayers(BlockBoxWorldStore.Session source) throws IOException {
+        var level = source.level();
+        for (var layer : BoxMigration.volume(source).clear()) {
+            if (layer.minY < level.getMinBuildHeight() || layer.maxY > level.getMaxBuildHeight())
+                throw new IOException("清空范围越出原生高度");
+            var area = new net.minecraft.world.level.levelgen.structure.BoundingBox(
+                layer.minX,layer.minY,layer.minZ,layer.maxX-1,layer.maxY-1,layer.maxZ-1);
+            for (var pos : positions(layer)) {
+                var old = level.getBlockState(pos);
+                if (old.isAir() && !old.hasBlockEntity()) continue;
+                source.writeProjection(pos,() -> {
+                    if (old.hasBlockEntity()) level.removeBlockEntity(pos);
+                    if (!level.setBlock(pos,net.minecraft.world.level.block.Blocks.AIR.defaultBlockState(),FLAGS)
+                        && !level.getBlockState(pos).isAir()) throw new IllegalStateException("无法清空高度外方块 " + pos);
+                });
+            }
+            level.getBlockTicks().clearArea(area);
+            level.getFluidTicks().clearArea(area);
+        }
+    }
+
+    static boolean material(net.minecraft.world.level.BlockGetter level, BlockPos pos, BlockState state) {
+        if (BoxCapabilities.candidate(state) || state.getBlock() instanceof ZoneProxyBlock) return false;
+        if (state.isAir()) return state == net.minecraft.world.level.block.Blocks.AIR.defaultBlockState();
+        return BlockOperation.independent(state.isCollisionShapeFullBlock(level,pos),
+            state.getPistonPushReaction() == net.minecraft.world.level.material.PushReaction.NORMAL
+                && state.getDestroySpeed(level,pos) >= 0,
+            state.getFluidState().isEmpty(), !state.isSignalSource(), state.hasBlockEntity());
     }
 
     public static CompoundTag captureBoxRegion(BlockBoxWorldStore.Session source) throws IOException {
@@ -51,262 +104,282 @@ public final class BlockBoxMigrator {
         if (returning != source.special()) throw new IllegalStateException("只能从对应的原生权威端封存");
         var manifest = source.manifest();
         if (returning) requireEmptyPeerProxies(source);
-        ListTag cells = new ListTag();
-        for (var pos : positions(manifest.transferBounds())) {
-            requireLoaded(source, pos);
-            var level = source.level();
-            var record = new CompoundTag();
-            record.put("state", NbtUtils.writeBlockState(level.getBlockState(pos)));
-            var tile = level.getBlockEntity(pos);
-            if (tile != null) record.put("tile", tile.saveWithFullMetadata());
-            record.putInt("proxy", ProxyFlagsExtractor.extract(level, pos, manifest.bounds()).pack());
-            cells.add(record);
+        requireLoaded(source);
+        checkEvents(source);
+        var mapping = TerrainMapping.source(source.mainWorld(),NativeTerrainRegistry.environment(),source.peerVersion());
+        var volume = BoxMigration.volume(source);
+        var discard = new MigrationImpact.Discard();
+        var scheduled = TerrainTickPositions.snapshot(source.level(),volume,discard);
+        if (!volume.clear().isEmpty()) {
+            var layers = new java.util.ArrayList<>(volume.clear());
+            layers.sort(java.util.Comparator.comparingInt((ZoneBounds b) -> b.minX)
+                .thenComparingInt(b -> b.minZ).thenComparingInt(b -> b.minY));
+            var states = new java.util.IdentityHashMap<BlockState,String>();
+            for (var layer : layers) for (var pos : positions(layer)) {
+                var state = source.proxySync().stored(pos);
+                if (state.isAir() && !state.hasBlockEntity()) continue;
+                var name = states.computeIfAbsent(state,v -> net.minecraft.nbt.NbtUtils.writeBlockState(v).toString());
+                discard.block(pos.asLong(),name,state.hasBlockEntity());
+            }
+        }
+        var positions = positions(source);
+        var cells = new BoxTransferPages.Builder(positions.grid());
+        var level = source.level();
+        var exclusions = new BoxMigration.Exclusions(manifest);
+        var air = net.minecraft.world.level.block.Blocks.AIR.defaultBlockState();
+        boolean reserveAir = BlockOperation.reservesOnlyAir(manifest);
+        boolean strict = manifest.transferBounds().takesMaterials();
+        var tiles = new java.util.HashSet<BlockPos>();
+        if (strict) for (var key : manifest.transferBounds().columns())
+            tiles.addAll(level.getChunkSource().getChunkNow(key.x,key.z).getBlockEntitiesPos());
+        var names = new java.util.IdentityHashMap<Block, ResourceLocation>();
+        for (var pos : positions) {
+            var state = source.proxySync().stored(pos);
+            if (exclusions.skips(pos.asLong())) {
+                cells.add(air, 0);
+                continue;
+            }
+            if (state.getBlock() instanceof ZoneProxyBlock) {
+                if (strict) throw BlockOperation.conflict(pos.asLong(),"所属端仍有异侧占位方块");
+                throw new BoxMigration.Declined("迁移范围内仍有异侧占位方块 " + pos);
+            }
+            var key = names.computeIfAbsent(state.getBlock(), ModernPlatform.BLOCKS::getKey);
+            if (reserveAir && !state.isAir() || scheduled.contains(pos.asLong()) || state.hasBlockEntity()
+                    || key == null || !mapping.accepts(key.toString())
+                    || strict && (tiles.contains(pos) || !material(level,pos,state))) {
+                exclusions.preserve(pos.asLong(), String.valueOf(key));
+                cells.add(air, 0);
+                continue;
+            }
+            if (state.isAir()) state = air;
+            int proxy = returning ? 0 : ProxyFlagsExtractor.extract(level, pos, manifest.bounds(), state).pack();
+            cells.add(state, proxy);
         }
         var region = new CompoundTag();
         region.putString("zone", manifest.zoneId().toString());
         region.putLong("scope", manifest.scopeEpoch());
         region.putLong("geometry", manifest.geometryRevision());
         region.putBoolean("returning", returning);
-        region.put("cells", cells);
+        region.putByteArray("biomes", BoxBiomes.capture(source));
+        region.putByteArray("mapping",mapping.header(discard.result()));
+        region.putByteArray("retained",exclusions.bytes());
+        var plot = volume.area().plotId();
+        if (!returning && plot != null && (!reserveAir || !volume.clear().isEmpty())) {
+            var transferable = volume.transferable();
+            var required = MovingPlots.requiredRemainder(level,plot,pos -> {
+                int x = pos.getX(), y = pos.getY(), z = pos.getZ();
+                if (transferable.owns(x,y,z)) return !exclusions.skips(pos.asLong());
+                for (var layer : volume.clear()) if (layer.ownsBlock(x,y,z)) return true;
+                return false;
+            });
+            if (required != null) region.putByteArray("requiredRemainder",
+                java.util.Base64.getDecoder().decode(required.inside(volume.area()).encode()));
+        }
+        cells.write(region);
         return region;
     }
 
-    public static void installBoxRegion(BlockBoxWorldStore.Session target, CompoundTag region) throws IOException {
+    static void installBoxRegion(BlockBoxWorldStore.Session target, CompoundTag region,
+                                 BoxMigration.Installation installation) throws IOException {
         target.requireThread();
         boolean returning = migration(target);
         if (returning == target.special()) throw new IllegalStateException("原生搬迁目标不符");
-        var positions = positions(target.manifest().transferBounds());
-        ListTag cells = validate(target, region, positions.size());
-        var prepared = new ArrayList<Install>(positions.size());
-        for (int i = 0; i < cells.size(); i++) {
+        var positions = positions(target);
+        requireLoaded(target);
+        if (!installation.retry()) checkEvents(target);
+        var mapping = TerrainMapping.receiver(target.mainWorld(),region.getByteArray("mapping"),target.peerVersion(),
+            NativeTerrainRegistry.environment(),new NativeTerrainRegistry()).forArea(target.manifest().transferBounds());
+        var biomes = BoxBiomes.decode(target.manifest().transferBounds(), returning, region.getByteArray("biomes"));
+        var exclusions = new BoxMigration.Exclusions(target.manifest());
+        exclusions.read(region.getByteArray("retained"));
+        var cells = validate(target,region,positions.grid(),mapping,i -> exclusions.skips(positions.get(i).asLong()));
+        // Destination ticks stay in their native queues. ServerLevel checks
+        // the block or fluid at dispatch time, including after installation.
+        for (int i = 0; i < positions.size(); i++) {
             var pos = positions.get(i);
-            requireLoaded(target, pos);
-            if (target.level().getBlockEntity(pos) instanceof ZoneProxyBlockEntity proxy && proxy.hasCustody())
-                throw new IOException("迁移范围仍有代理资源，须先取回");
-            var record = cells.getCompound(i);
-            var state = decode(record.getCompound("state"));
-            BlockEntity tile = null;
-            if (record.contains("tile", 10)) {
-                var encodedTile = record.getCompound("tile");
-                tile = BlockEntity.loadStatic(pos, state, encodedTile.copy());
-                if (tile == null || !tile.getType().isValid(state) || !tile.saveWithFullMetadata().equals(encodedTile))
-                    throw new IOException("目标版本无法完整还原方块实体 " + pos);
+            if (exclusions.skips(pos.asLong())) continue;
+            if (cells.state(i) == null || target.manifest().transferBounds().takesMaterials()
+                    && !material(target.level(),pos,cells.state(i))) {
+                exclusions.preserve(pos.asLong(), "目标无法安全表示的状态");
+                continue;
             }
-            prepared.add(new Install(pos, state, tile));
+            var current = target.proxySync().stored(pos);
+            if (installation.retry() && current == cells.state(i)) continue;
+            boolean empty = target.manifest().transferBounds().takesMaterials()
+                ? current == net.minecraft.world.level.block.Blocks.AIR.defaultBlockState() : current.isAir();
+            if (!empty && !(current.getBlock() instanceof ZoneProxyBlock))
+                throw BlockOperation.occupied(pos.asLong(),String.valueOf(ModernPlatform.BLOCKS.getKey(current.getBlock())));
         }
-        for (var entry : prepared) {
-            target.writeProjection(entry.pos, () -> {
-                var level = target.level();
-                level.removeBlockEntity(entry.pos);
-                if (level.getBlockState(entry.pos) != entry.state && !level.setBlock(entry.pos, entry.state, FLAGS))
-                    throw new IllegalStateException("无法安装原生方块 " + entry.pos);
-                if (entry.tile != null) level.setBlockEntity(entry.tile);
+        var level = target.level();
+        boolean held=false;
+        for (var key : target.manifest().transferBounds().columns()) {
+            var chunk = level.getChunkSource().getChunkNow(key.x, key.z);
+            for (var pos : chunk.getBlockEntitiesPos()) {
+                if (!target.manifest().transferBounds().ownsBlock(pos.getX(), pos.getY(), pos.getZ())
+                        || exclusions.skips(pos.asLong())) continue;
+                if (!(level.getBlockEntity(pos) instanceof ZoneProxyBlockEntity proxy))
+                    throw BoxMigration.Declined.local("目标已有原生方块实体 " + pos);
+                if (proxy.hasCustody()) {
+                    if (!stableProxy(target,pos,proxy)) throw new BoxMigration.Declined("代理资源仍有预留或绑定待核实");
+                    held=true;
+                }
+            }
+        }
+        if (held) {
+            String reason="迁移范围仍有代理资源，须先取回";
+            if (!installation.retry() && BoxMigration.returningGenerated(target.manifest())) throw BoxMigration.Declined.local(reason);
+            throw new BoxMigration.Declined(reason);
+        }
+        mapping.preview(target,exclusions);
+        if (region.contains("requiredRemainder", Tag.TAG_BYTE_ARRAY))
+            exclusions.requireRemainder(region.getByteArray("requiredRemainder"));
+        installation.begin(exclusions,mapping.targetStamp());
+        BoxBiomes.install(target, biomes);
+        for (int i = 0; i < positions.size(); i++) {
+            var pos = positions.get(i);
+            if (exclusions.skips(pos.asLong())) continue;
+            var state = cells.state(i);
+            var old = target.proxySync().stored(pos);
+            if (old == state) continue;
+            target.projection.write(pos.asLong(), state, () -> {
+                if (old.hasBlockEntity()) level.removeBlockEntity(pos);
+                boolean changed = level.setBlock(pos, state, FLAGS);
+                var stored = target.proxySync().stored(pos);
+                if (!changed || stored != state)
+                    throw new IllegalStateException("无法安装原生方块 " + pos + " 写入=" + changed
+                        + " 预期=" + state + " 实际=" + stored);
             });
         }
     }
 
-    private record Install(BlockPos pos, BlockState state, BlockEntity tile) {}
+    /** Called at LevelChunk's placement dispatch, after native storage, lighting and removal. */
+    public static void onPlace(BlockState state, Level level, BlockPos pos, BlockState old, boolean moving) {
+        var box = level instanceof ServerLevel server ? BlockBoxWorldStore.session(server) : null;
+        if (box != null && box.projection.consumeImport(state,pos.getX(),pos.getY(),pos.getZ())) return;
+        state.onPlace(level,pos,old,moving);
+    }
 
-    /** Preserve the first sealed batch through retries and process restarts. */
-    public static void seal(BlockBoxWorldStore.Session source) throws IOException {
-        refresh(source);
-        Path stage = transferFile(source);
-        if (Files.isRegularFile(stage)) {
-            validate(source, unpack(read(stage)), positions(source.manifest().transferBounds()).size());
-            return;
-        }
+    static byte[] capture(BlockBoxWorldStore.Session source) throws IOException {
         var compressed = new ByteArrayOutputStream();
         NbtIo.writeCompressed(captureBoxRegion(source), compressed);
-        if (compressed.size() > MAX_TRANSFER_BYTES) throw new IOException("一次性原生搬迁超出暂存预算");
-        AtomicFiles.atomicBytes(stage, compressed.toByteArray());
+        return compressed.toByteArray();
     }
 
-    public static void receive(BlockBoxWorldStore.Session target) throws IOException {
-        refresh(target);
-        byte[] bytes = read(transferFile(target));
-        String digest = digest(bytes);
-        Path receipt = receiptFile(target);
-        if (Files.isRegularFile(receipt) && Files.readString(receipt).equals(digest)) return;
-        installBoxRegion(target, unpack(bytes));
-        target.level().save(null, true, false);
-        AtomicFiles.atomicBytes(receipt, digest.getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+    static BoxMigration.Exclusions verify(BlockBoxWorldStore.Session source, byte[] bytes) throws IOException {
+        var region = unpack(bytes);
+        validate(source,region,positions(source).grid(),null,i -> false);
+        var exclusions = new BoxMigration.Exclusions(source.manifest());
+        exclusions.read(region.getByteArray("retained"));
+        return exclusions;
     }
 
-    public static void beginUnlock(BlockBoxWorldStore.Session main) throws IOException {
-        main.requireThread();
-        if (main.special() || main.manifest().state() != BlockBoxManifest.State.ACTIVE)
-            throw new IllegalStateException("只有主端可以开始归档方块盒");
-        if (!main.transfersIdle()) throw new IOException("方块盒仍有在途转运，须先结清");
-        phase(main, BlockBoxManifest.State.UNLOCKING);
-    }
-
-    public static void beginEdit(BlockBoxWorldStore.Session main, BlockBoxManifest next) throws IOException {
-        main.requireThread();
-        if (main.special() || main.manifest().state() != BlockBoxManifest.State.ACTIVE || next.change() == null
-            || !main.manifest().edit(next.change(), next.state() == BlockBoxManifest.State.CREATING).json().equals(next.json()))
-            throw new IOException("时区范围已变化，请重新选择");
-        if (!main.transfersIdle()) throw new IOException("时区仍有在途转运，须先结清");
-        next.save(main.mainWorld());
-        main.refresh(next);
-    }
-
-    public static void cancelCreating(BlockBoxWorldStore.Session main) throws IOException {
-        main.requireThread();
-        if (main.special() || main.manifest().state() != BlockBoxManifest.State.CREATING)
-            throw new IOException("当前方块盒已开始接管");
-        if (destinationSaved(main)) throw new IOException("客端已确认搬迁，请完成接管后再迁回");
-        phase(main, BlockBoxManifest.State.ARCHIVED);
+    private static boolean stableProxy(BlockBoxWorldStore.Session side,BlockPos pos,ZoneProxyBlockEntity proxy) {
+        if (proxy.virtual() || proxy.isRemoved() || side.ports().resident(pos)!=proxy || side.owns(pos)) return false;
+        var scope=side.portScope();
+        if (scope.ownsPort(pos.asLong(),side.special()) || scope.portSpace(pos.asLong())!=null) return false;
+        var out=proxy.checkpoint(false);
+        var in=proxy.checkpoint(true);
+        if (out==null || in==null || out.reserved() || in.reserved() || !out.endpoint().equals(in.endpoint())) return false;
+        var endpoint=out.endpoint();
+        return endpoint.x()==pos.getX() && endpoint.y()==pos.getY() && endpoint.z()==pos.getZ()
+            && endpoint.instanceId().equals(side.instance());
     }
 
     private static void requireEmptyPeerProxies(BlockBoxWorldStore.Session peer) throws IOException {
-        for (var bounds : peer.manifest().transferBounds().parts()) requireEmptyPeerProxies(peer, bounds);
-    }
-
-    private static void requireEmptyPeerProxies(BlockBoxWorldStore.Session peer, ZoneBounds bounds) throws IOException {
-        for (int z = (bounds.minZ - 1) >> 4; z <= bounds.maxZ >> 4; z++)
-            for (int x = (bounds.minX - 1) >> 4; x <= bounds.maxX >> 4; x++) {
-                var chunk = peer.level().getChunkSource().getChunkNow(x, z);
-                if (chunk == null) throw new IOException("原生搬迁边界区块未就绪");
-                for (var tile : chunk.getBlockEntities().values()) {
-                    var p = tile.getBlockPos();
-                    if (bounds.isBoundaryBlock(p.getX(), p.getY(), p.getZ()) && tile instanceof ZoneProxyBlockEntity proxy && proxy.hasCustody())
-                        throw new IOException("时区端仍有代理资源，须先取回");
-                }
+        var bounds = peer.manifest().transferBounds();
+        for (var key : peer.sharedIndex(bounds).projectionColumns()) {
+            var chunk = peer.level().getChunkSource().getChunkNow(key.x, key.z);
+            if (chunk == null) throw new BoxMigration.Pending("原生搬迁边界区块未就绪 " + key);
+            for (var pos : chunk.getBlockEntitiesPos()) {
+                if (bounds.isBoundaryBlock(pos.getX(), pos.getY(), pos.getZ())
+                    && peer.level().getBlockEntity(pos) instanceof ZoneProxyBlockEntity proxy && proxy.hasCustody())
+                    throw new BoxMigration.Declined("时区端仍有代理资源，须先取回");
             }
+        }
     }
 
     /** Keep the sealed batch until the receiver and the still-running peer have both saved. */
-    static void clearReturned(BlockBoxWorldStore.Session peer) throws IOException {
-        peer.requireThread();
-        if (Files.isRegularFile(clearedFile(peer))) return;
-        var bytes = read(transferFile(peer));
-        if (!digest(bytes).equals(Files.readString(receiptFile(peer)))) throw new IOException("迁回回执无效");
-        var positions = positions(peer.manifest().change());
-        for (var pos : positions) requireLoaded(peer, pos);
-        for (var pos : positions) peer.writeProjection(pos, () -> {
+    static void retire(BlockBoxWorldStore.Session peer, BoxMigration.Exclusions retained, BlockBoxManifest after) throws IOException {
+        var positions = positions(peer);
+        requireLoaded(peer);
+        requireEmptyPeerProxies(peer);
+        discardLayers(peer);
+        for (var pos : positions) if (!retained.skips(pos.asLong())) peer.writeProjection(pos, () -> {
             var level = peer.level();
             level.removeBlockEntity(pos);
             if (!level.getBlockState(pos).isAir() && !level.setBlock(pos, net.minecraft.world.level.block.Blocks.AIR.defaultBlockState(), FLAGS))
                 throw new IllegalStateException("无法释放客端方块 " + pos);
         });
-        peer.level().save(null, true, false);
-        AtomicFiles.atomicBytes(clearedFile(peer), digest(bytes).getBytes(java.nio.charset.StandardCharsets.US_ASCII));
     }
 
-    public static void finish(BlockBoxWorldStore.Session main) throws IOException {
-        main.requireThread();
-        refresh(main);
-        if (main.special()) throw new IllegalStateException("只有主端可以提交方块盒搬迁");
-        boolean returning = migration(main);
-        Path cleared = returning && main.manifest().change() != null ? clearedFile(main) : null;
-        if (cleared != null && !Files.isRegularFile(cleared)) return;
-        byte[] bytes = read(transferFile(main));
-        if (cleared != null && !Files.readString(cleared).equals(digest(bytes))) throw new IOException("客端释放回执无效");
-        if (!Files.readString(receiptFile(main)).equals(digest(bytes))) throw new IOException("目标原生存档尚未确认搬迁");
-        if (!returning) {
-            var positions = positions(main.manifest().transferBounds());
-            var cells = validate(main, unpack(bytes), positions.size());
-            for (var pos : positions) requireLoaded(main, pos);
-            for (int i = 0; i < positions.size(); i++) {
-                var pos = positions.get(i);
-                if (!(main.level().getBlockEntity(pos) instanceof ZoneProxyBlockEntity)) main.level().removeBlockEntity(pos);
-                main.proxySync().install(pos, ProxyBlockFlags.unpack(cells.getCompound(i).getInt("proxy")));
-            }
-            main.level().save(null, true, false);
+    static void seed(BlockBoxWorldStore.Session main, byte[] bytes, BoxMigration.Exclusions retained) throws IOException {
+        var positions = positions(main);
+        var region = unpack(bytes);
+        var cells = validate(main,region,positions.grid(),null,i -> false);
+        var exclusions = new BoxMigration.Exclusions(main.manifest());
+        exclusions.read(region.getByteArray("retained"));
+        retained.requireAll(exclusions);
+        requireLoaded(main);
+        discardLayers(main);
+        for (int i = 0; i < positions.size(); i++) {
+            var pos = positions.get(i);
+            if (retained.skips(pos.asLong())) continue;
+            if (main.proxySync().stored(pos).hasBlockEntity()
+                && !(main.level().getBlockEntity(pos) instanceof ZoneProxyBlockEntity))
+                throw new IOException("原生方块实体不在保留列表内 " + pos);
+            main.proxySync().retire(pos, ProxyBlockFlags.unpack(cells.proxy(i)));
         }
-        Path stage = transferFile(main), receipt = receiptFile(main);
-        phase(main, returning ? BlockBoxManifest.State.ARCHIVED : BlockBoxManifest.State.ACTIVE);
-        Files.deleteIfExists(stage);
-        Files.deleteIfExists(receipt);
-        if (cleared != null) Files.deleteIfExists(cleared);
     }
 
-    public static void refresh(BlockBoxWorldStore.Session side) throws IOException {
-        side.refresh(BlockBoxManifest.load(side.mainWorld(), side.manifest().zoneId()));
-    }
-
-    static boolean waitingForSource(BlockBoxWorldStore.Session side) {
-        return !Files.isRegularFile(transferFile(side));
-    }
-
-    static boolean destinationSaved(BlockBoxWorldStore.Session side) {
-        return Files.isRegularFile(receiptFile(side));
-    }
-
-    static void phase(BlockBoxWorldStore.Session main, BlockBoxManifest.State state) throws IOException {
-        main.requireThread();
-        var old = main.manifest();
-        var manifest = old.transition(state);
-        manifest.save(main.mainWorld());
-        main.refresh(manifest);
-    }
-
-    private static ListTag validate(BlockBoxWorldStore.Session session, CompoundTag data, int size) throws IOException {
+    private static TerrainPages<BlockState> validate(BlockBoxWorldStore.Session session, CompoundTag data, MigrationGrid grid,
+            TerrainMapping<BlockState> mapping, java.util.function.IntPredicate skipped) throws IOException {
         var manifest = session.manifest();
-        var cells = data.getList("cells", 10);
         if (!manifest.zoneId().toString().equals(data.getString("zone")) || data.getLong("scope") != manifest.scopeEpoch()
             || data.getLong("geometry") != manifest.geometryRevision() || data.getBoolean("returning") != migration(session)
-            || cells.size() != size) throw new IOException("原生搬迁数据与当前几何、阶段或写权不符");
-        return cells;
+            || !data.contains("biomes", Tag.TAG_BYTE_ARRAY) || !data.contains("retained", Tag.TAG_BYTE_ARRAY) || !data.contains("returning", Tag.TAG_BYTE)) throw new IOException("原生搬迁数据与当前几何、阶段或写权不符");
+        if (mapping == null) TerrainMapping.verifySource(session,data.getByteArray("mapping"),
+            NativeTerrainRegistry.environment(),session.peerVersion());
+        return BoxTransferPages.read(data,grid,mapping != null,mapping,skipped);
     }
 
-    private static boolean migration(BlockBoxWorldStore.Session session) {
-        return switch (session.manifest().state()) {
-            case CREATING -> false;
-            case UNLOCKING -> true;
-            default -> throw new IllegalStateException("方块盒当前不在原生搬迁阶段");
-        };
-    }
-
-    private static void requireLoaded(BlockBoxWorldStore.Session session, BlockPos pos) throws IOException {
-        if (pos.getY() < session.level().getMinBuildHeight() || pos.getY() >= session.level().getMaxBuildHeight()
-            || !session.level().hasChunkAt(pos)) throw new IOException("原生搬迁区块未就绪 " + pos);
+    private static void requireLoaded(BlockBoxWorldStore.Session session) throws IOException {
+        var bounds = session.manifest().transferBounds();
+        var level = session.level();
+        if (!bounds.fitsHeight(level.getMinBuildHeight(), level.getMaxBuildHeight(), session.special()))
+            throw new BoxMigration.Declined("原生搬迁高度超出维度范围");
+        for (var column : bounds.columns())
+            if (level.getChunkSource().getChunkNow(column.x, column.z) == null)
+                throw new BoxMigration.Pending("原生搬迁区块未就绪 " + column);
     }
 
     static BlockState decode(CompoundTag encoded) throws IOException {
-        var key = ResourceLocation.tryParse(encoded.getString("Name"));
-        if (key == null || !ForgeRegistries.BLOCKS.containsKey(key)) throw new IOException("目标版本缺少原生方块 " + key);
-        var block = ForgeRegistries.BLOCKS.getValue(key);
-        BlockState state = block.defaultBlockState();
-        var properties = encoded.getCompound("Properties");
-        for (String name : properties.getAllKeys()) {
-            var property = block.getStateDefinition().getProperty(name);
-            // 1.18.2 leaves are always dry. Drop only the explicit dry default written by
-            // 1.20.1, never a water source, an unknown property or a modded block state.
-            if (property == null && name.equals("waterlogged") && "false".equals(properties.getString(name))
-                && key.getNamespace().equals("minecraft") && block instanceof LeavesBlock) continue;
-            if (property == null) throw new IOException("目标版本缺少原生方块属性 " + key + " " + name);
-            state = withProperty(state, property, properties.getString(name));
+        return decode(encoded,new NativeTerrainRegistry());
+    }
+
+    static BlockState decode(CompoundTag encoded,NativeTerrainRegistry nativeRegistry) throws IOException {
+        String name = encoded.getString("Name");
+        var props = BoxTransferPages.properties(encoded);
+        try {
+            var exact = nativeRegistry.construct(new MigrationRules.State(name,props));
+            if (exact != null) return exact;
+            var converted = CompatibilityRules.builtins().resolveAfterNativeMiss(
+                new CanonicalBlockState(name,props,false,""),Nexus.VERSION,java.util.Map.of(),nativeRegistry);
+            if (converted.compatible()) {
+                var state = nativeRegistry.construct(new MigrationRules.State(converted.block,converted.properties));
+                if (state != null) return state;
+            }
+        } catch (IllegalArgumentException bad) { throw new IOException("无效的原生方块状态",bad); }
+        var schema = nativeRegistry.schema(name);
+        if (schema != null) for (var entry : props.entrySet()) {
+            if (!schema.containsKey(entry.getKey())) throw new IOException("目标版本缺少原生方块属性 " + name + " " + entry.getKey());
+            if (!schema.get(entry.getKey()).contains(entry.getValue()))
+                throw new IOException("目标版本不支持属性值 " + name + " " + entry);
         }
-        return state;
+        throw new IOException("原生版本不支持该方块状态 " + name);
     }
 
-    private static <T extends Comparable<T>> BlockState withProperty(BlockState state, Property<T> property, String value) throws IOException {
-        return state.setValue(property, property.getValue(value).orElseThrow(() -> new IOException("目标版本不支持属性值 " + value)));
+    static CompoundTag unpack(byte[] encoded) throws IOException {
+        return ModernPlatform.compressed(new ByteArrayInputStream(encoded));
     }
 
-    private static Path file(BlockBoxWorldStore.Session session, String suffix) {
-        var manifest = session.manifest();
-        var name = migration(session) ? "restore-box" : "create-box";
-        if (manifest.change() != null) name += "-" + manifest.geometryRevision();
-        return manifest.directory(session.mainWorld()).resolve(name + suffix);
-    }
-
-    private static Path transferFile(BlockBoxWorldStore.Session session) { return file(session, ".nbt"); }
-    private static Path receiptFile(BlockBoxWorldStore.Session session) { return file(session, ".ready"); }
-    private static Path clearedFile(BlockBoxWorldStore.Session session) { return file(session, ".cleared"); }
-
-    private static byte[] read(Path path) throws IOException {
-        if (Files.size(path) > MAX_TRANSFER_BYTES) throw new IOException("一次性原生搬迁超出暂存预算");
-        return Files.readAllBytes(path);
-    }
-
-    private static CompoundTag unpack(byte[] encoded) throws IOException {
-        return NbtIo.readCompressed(new ByteArrayInputStream(encoded));
-    }
-
-    private static String digest(byte[] data) {
-        try { return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(data)); }
-        catch (NoSuchAlgorithmException unavailable) { throw new AssertionError(unavailable); }
-    }
 }

@@ -92,9 +92,7 @@ public final class PlayerCompatibilityTest {
             check(WorldExtras.playerEffectsCleared(file,WorldExtras.readCarry(file)),"Milk or death witness did not persist");
             check(!WorldExtras.playerEffectsCleared(file,carry(original,applied)),"Old effect witness cleared a new import");
         } finally {
-            Files.deleteIfExists(folder.resolve("player-effects-cleared"));
-            Files.deleteIfExists(folder.resolve("environment.json.gz"));
-            Files.deleteIfExists(folder);
+            TestFiles.deleteTree(folder);
         }
     }
 

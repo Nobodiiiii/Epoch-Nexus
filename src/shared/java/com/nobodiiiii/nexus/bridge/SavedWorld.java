@@ -12,10 +12,12 @@ public final class SavedWorld {
         return id==null || id.isJsonNull() ? null : root.resolve("checkpoints").resolve(id.getAsString());
     }
 
-    private static String publish(Snapshot snapshot, WorldBinding binding, ChunkStore.Lease lease, String terrainRoot) throws IOException {
+    private static String publish(Snapshot snapshot, WorldBinding binding, ChunkStore.Lease lease, String terrainRoot,
+                                  boolean nativeSave) throws IOException {
         snapshot.validate();
         WorldService service = WorldService.open(Paths.get(binding.authority),binding.worldId);
         com.google.gson.JsonObject args=lease.args();
+        args.addProperty("nativeSave", nativeSave);
         args.addProperty("root",terrainRoot); args.add("snapshot",ChunkStore.JSON.toJsonTree(snapshot));
         return service.call("save",args).getAsString();
     }
@@ -28,10 +30,11 @@ public final class SavedWorld {
         private final java.util.concurrent.atomic.AtomicReference<IOException> failure =
                 new java.util.concurrent.atomic.AtomicReference<IOException>();
         private Future<?> last;
-        public synchronized void submit(Snapshot snapshot, WorldBinding binding, ChunkStore.Lease lease, String terrainRoot) throws IOException {
+        public synchronized void submit(Snapshot snapshot, WorldBinding binding, ChunkStore.Lease lease, String terrainRoot,
+                                        boolean nativeSave) throws IOException {
             if (worker.isShutdown()) throw new IOException("Checkpoint publisher has stopped");
             if (worker.getQueue().remainingCapacity() == 0) worker.getQueue().poll();
-            last = worker.submit(() -> { try { publish(snapshot, binding, lease, terrainRoot); } catch (IOException error) { failure.set(error); } });
+            last = worker.submit(() -> { try { publish(snapshot, binding, lease, terrainRoot, nativeSave); } catch (IOException error) { failure.set(error); } });
         }
         private void awaitPending() throws IOException {
             try { if (last != null) last.get(30, TimeUnit.SECONDS); }
@@ -49,7 +52,7 @@ public final class SavedWorld {
         public synchronized void export(Snapshot snapshot, Path file, WorldBinding binding, ChunkStore.Lease lease, String terrainRoot) throws IOException {
             await();
             last = worker.submit(() -> {
-                try { StreamCheckpoint.ticket(file, publish(snapshot, binding, lease, terrainRoot)); }
+                try { StreamCheckpoint.ticket(file, publish(snapshot, binding, lease, terrainRoot, false)); }
                 catch (IOException error) { failure.set(error); }
             });
             await();

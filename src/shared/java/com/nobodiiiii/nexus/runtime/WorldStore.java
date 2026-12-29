@@ -104,16 +104,24 @@ public final class WorldStore {
         }
     }
     static void initialize(Path root, String world) throws IOException {
+        try (var ignored = open(root, world)) { }
+    }
+
+    static JournalTables open(Path root, String world) throws IOException {
         if (!canonicalUuid(world).equals(world)) throw new IllegalArgumentException("Invalid world identity");
         Files.createDirectories(root);
-        try (JournalTables db = connect(root)) {
-
+        JournalTables db = connect(root);
+        try {
             db.transaction(true, () -> {
                 JournalTables.Row row = db.row("SELECT id FROM @world");
                 if (row != null && !world.equals(row.string(0))) throw new IllegalArgumentException("Mismatched world database");
                 if (row == null) db.update("INSERT INTO @world(id) VALUES (?)", world);
                 return null;
             });
+            return db;
+        } catch (RuntimeException | Error failure) {
+            db.close();
+            throw failure;
         }
     }
 

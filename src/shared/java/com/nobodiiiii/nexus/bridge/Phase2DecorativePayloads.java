@@ -76,7 +76,7 @@ public final class Phase2DecorativePayloads {
     }
 
     private static boolean skull(SnbtFields data, String target) throws IOException {
-        if (data.has(SKULL_SOUND) && (!"1.20.1".equals(target)
+        if (data.has(SKULL_SOUND) && (!GameVersion.supports(target, GameVersion.Feature.SKULL_SOUND)
                 || !SOUND_ID.matcher(ItemMetadata.text(data, SKULL_SOUND)).matches())) return false;
         String sourceKey = null;
         for (String candidate : new String[] {"Owner", "SkullOwner", "ExtraType"}) {

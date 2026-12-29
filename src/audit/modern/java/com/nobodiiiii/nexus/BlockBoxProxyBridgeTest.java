@@ -1,10 +1,13 @@
 package com.nobodiiiii.nexus;
 
+import com.nobodiiiii.nexus.box.BlockBoxMounts;
+import com.nobodiiiii.nexus.bridge.NativeWorldFileStorage;
+import com.nobodiiiii.nexus.bridge.WorldFileData;
+
 import com.nobodiiiii.nexus.box.BlockBoxCapabilityBridge;
 import com.nobodiiiii.nexus.box.BlockBoxGuards;
 import com.nobodiiiii.nexus.box.BlockBoxManifest;
 import com.nobodiiiii.nexus.box.BlockBoxMigrator;
-import com.nobodiiiii.nexus.box.BlockBoxWorldStore;
 import com.nobodiiiii.nexus.box.BoundaryBufferState;
 import com.nobodiiiii.nexus.box.BoundaryTransferLedger.*;
 import com.nobodiiiii.nexus.box.ProxyBlockFlags;
@@ -30,27 +33,47 @@ import net.minecraftforge.fml.loading.FMLLoader;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.Comparator;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
 public final class BlockBoxProxyBridgeTest {
-    public static void main(String[] args) throws Exception {
+    public static void bootstrap() throws Exception {
+        ZoneLocalSession.install(ModernSessionPlatform.INSTANCE);
         var dist = FMLLoader.class.getDeclaredField("dist");
         dist.setAccessible(true);
         dist.set(null, Dist.DEDICATED_SERVER);
         RegistryAudit.bootstrap();
+    }
+
+    public static ZoneProxyBlock registerProxy() throws Exception {
         // The standalone fixture bypasses Forge's registry events.
         UnknownNbtPlatform.registerUnknown();
+        UnknownNbtPlatform.registerUnavailableItem();
         ZoneProxyBlock block = new ZoneProxyBlock();
         UnknownNbtTest.bind(Nexus.ZONE_PROXY, block);
         UnknownNbtTest.bind(Nexus.ZONE_PROXY_ENTITY, BlockEntityType.Builder.of(ZoneProxyBlockEntity::new, block).build(null));
+        return block;
+    }
+
+    public static void main(String[] args) throws Exception {
+        bootstrap();
+        com.nobodiiiii.nexus.box.BlockBoxMailboxTest.terrainExchange(Nexus.VERSION);
+        if (System.getProperty("nexus.audit.readTerrain") != null) {
+            UnknownNbtPlatform.registerUnavailableItem();
+            exchangeItems();
+            verifyComponentEnvelope(System.getProperty("nexus.audit.readTerrain"));
+            return;
+        }
+        ZoneProxyBlock block = registerProxy();
+        exchangeItems();
         var bounds = ZoneBounds.blockBox(-2, 60, 3, 0, 62, 5);
         var manifest = new BlockBoxManifest(UUID.randomUUID(), bounds, "main", "peer", Nexus.VERSION,
             BlockBoxManifest.State.CREATING, 2, 4);
         verifyBlock(bounds, block);
+        com.nobodiiiii.nexus.box.ZoneProxyCapabilitiesTest.verify(block);
+        com.nobodiiiii.nexus.box.ZoneFluidViewTest.verify(block);
 
         var world = Files.createTempDirectory(Path.of("."), "nexus-box-audit-");
         try {
@@ -79,8 +102,8 @@ public final class BlockBoxProxyBridgeTest {
                     && !settings.getBoolean("features") && settings.getList("layers", 10).getCompound(0).getString("block").equals("minecraft:air"),
                     "双方版本能读取空白超平坦原生存档配置");
             }
-            try (var main = BlockBoxWorldStore.prepare(world, manifest.zoneId(), false);
-                 var peer = BlockBoxWorldStore.prepare(world, manifest.zoneId(), true)) {
+            try (var main = BlockBoxMounts.prepare(world, manifest.zoneId(), false);
+                 var peer = BlockBoxMounts.prepare(world, manifest.zoneId(), true)) {
                 check(main.world().equals(world.toRealPath()) && peer.world().equals(manifest.peerWorld(main.world())),
                     "原生挂载必须隔离两端目录");
                 check(Files.isRegularFile(main.world().resolve("nexus/box-native.json"))
@@ -88,9 +111,7 @@ public final class BlockBoxProxyBridgeTest {
             }
             verifySettlement(manifest, world);
         } finally {
-            try (var files = Files.walk(world)) {
-                for (var file : files.sorted(Comparator.reverseOrder()).toList()) Files.deleteIfExists(file);
-            }
+            com.nobodiiiii.nexus.bridge.TestFiles.deleteTree(world);
         }
         System.out.println("PASS " + Nexus.VERSION + " 占位剔面、碰撞/光照、按需 BE、原生目录隔离与异步物/流/电恢复");
     }
@@ -117,6 +138,14 @@ public final class BlockBoxProxyBridgeTest {
             "光照与上半砖碰撞独立于可见性");
         check(Block.shouldRenderFace(Blocks.STONE.defaultBlockState(), view(online), border.west(), Direction.EAST, border)
             && online.getPistonPushReaction() == PushReaction.BLOCK, "在线占位不得剔除相邻真实面或被推动");
+        var outline = ZoneRenderCapture.proxyOutline(view(online), border, CollisionContext.empty());
+        check(outline != null && outline.minY == border.getY() + .5 && outline.maxY == border.getY() + 1
+            && ZoneRenderCapture.proxyOutline(view(dormant), border, CollisionContext.empty()) == null
+            && ZoneRenderCapture.proxyOutline(view(Blocks.STONE.defaultBlockState()), border, CollisionContext.empty()) == null,
+            "在线代理选框使用原生选中形状，休眠代理和本地方块保留原版绘制");
+        var passable = block.projection(torch, true, false);
+        check(ZoneRenderCapture.proxyOutline(view(passable), border, CollisionContext.empty()) != null
+            && passable.getCollisionShape(view(passable), border).isEmpty(), "可选择的无碰撞方块仍有选框");
         check(online.getValue(ZoneProxyBlock.HAS_CAP) && block.newBlockEntity(border, online) instanceof ZoneProxyBlockEntity
             && !ordinary.getValue(ZoneProxyBlock.HAS_CAP) && block.newBlockEntity(inside, ordinary) == null, "仅贴界能力格创建 BE");
 
@@ -226,5 +255,48 @@ public final class BlockBoxProxyBridgeTest {
 
     private static void check(boolean condition, String description) {
         if (!condition) throw new AssertionError(description);
+    }
+
+    private static void verifyWorldFiles(Path input) throws Exception {
+        var folder = Files.createTempDirectory(Path.of("."), "nexus-files-").toRealPath();
+        try {
+            var gson = new com.google.gson.Gson();
+            var source = gson.fromJson(Files.readString(Path.of(input + ".world")), WorldFileData.class);
+            var plan = WorldFileData.project(source, Nexus.VERSION, NativeWorldFiles::supportsCriterion);
+            var storage = new net.minecraft.world.level.storage.DimensionDataStorage(folder.toFile(),
+                net.minecraft.util.datafix.DataFixers.getDataFixer());
+            var access = new NativeWorldFiles(storage, new net.minecraft.world.scores.Scoreboard(), folder);
+            NativeWorldFileStorage.prepare(access, plan.nativeFiles).apply();
+            plan.carry.rememberApplied();
+            var readback = NativeWorldFileStorage.capture(access);
+            check(readback.mapHighWater == 17 && readback.maps.get(17).contains("EntityId:123"), "Map markers missing");
+            check(readback.scoreboard.contains("slot_18") && !readback.scoreboard.contains("format"), "Scoreboard projection");
+            var returned = WorldFileData.capture(Nexus.VERSION, readback, plan.carry);
+            Files.writeString(input.resolveSibling(Nexus.VERSION + ".nbt.world"), gson.toJson(returned));
+            System.out.println("PASS 1.21.1 native markers and scoreboard in " + Nexus.VERSION);
+        } finally {
+            com.nobodiiiii.nexus.bridge.TestFiles.deleteTree(folder);
+        }
+    }
+
+    private static void exchangeItems() throws Exception {
+        var cherry=net.minecraftforge.registries.ForgeRegistries.ITEMS.getValue(
+            new net.minecraft.resources.ResourceLocation("minecraft","cherry_log"));
+        NativeItemViews.exchange(Nexus.VERSION.equals("1.20.1") ? new net.minecraft.world.item.ItemStack(cherry,3) : null);
+    }
+
+    private static void verifyComponentEnvelope(String inputs) throws Exception {
+        for (String input : inputs.split(java.io.File.pathSeparator)) {
+            var file = Path.of(input);
+            if (!file.getFileName().toString().equals("1.21.1.nbt")) continue;
+            var source = net.minecraft.nbt.TagParser.parseTag(Files.readString(Path.of(input + ".item")));
+            var sealed = ModernPlatform.parse(ItemTransfer.decode(source));
+            check(sealed.is(Nexus.UNAVAILABLE_ITEM.get()) && sealed.getCount() == 13, "Component patch must stay sealed");
+            var outgoing = ItemTransfer.original(ModernPlatform.save(sealed.split(5)));
+            outgoing.putByte("Slot", (byte)7);
+            check(sealed.getCount() == 8, "Splitting the sealed stack duplicated an item");
+            Files.writeString(file.resolveSibling(Nexus.VERSION + ".nbt.item"), outgoing.toString());
+            verifyWorldFiles(file);
+        }
     }
 }

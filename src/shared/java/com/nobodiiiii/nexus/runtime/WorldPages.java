@@ -19,7 +19,7 @@ import static com.nobodiiiii.nexus.runtime.WorldStore.*;
 
 /** Revisioned scheduled ticks and actors, including dormant actor and frozen read semantics. */
 final class WorldPages {
-    private static final Set<String> VERSIONS = Set.of("1.7.10", "1.12.2", "1.16.5", "1.18.2", "1.20.1");
+    private static final List<String> VERSIONS = com.nobodiiiii.nexus.bridge.GameVersion.CODECS;
     private static final String ACTORS_HERE = """
         FROM actors a WHERE a.dim=? AND a.x=? AND a.z=? AND a.body IS NOT NULL AND a.rev=(
             SELECT max(b.rev) FROM actors b WHERE b.uuid=a.uuid AND b.rev<=?)

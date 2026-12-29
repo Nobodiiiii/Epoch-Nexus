@@ -6,6 +6,7 @@ run/
 run-data/
 logs/
 .idea/
+neoforge1211/.vscode/launch.json
 *.iml
 .classpath
 .project

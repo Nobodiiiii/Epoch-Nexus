@@ -59,6 +59,9 @@ public final class NativeProjectileTest {
         seedEvents();
         ServerLevel level = allocate(ServerLevel.class);
         ProjectileFixturePlatform.initLevel(level);
+        NativeTerrainAudit.verify(level);
+        NativeAttackAudit.verify();
+        NativeCombatAudit.verify();
         verifyThrownPotion(level);
         verifyArrow(level);
         verifyEmbeddedArrow(level);

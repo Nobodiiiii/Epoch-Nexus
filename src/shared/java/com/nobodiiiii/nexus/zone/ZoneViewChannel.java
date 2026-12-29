@@ -1,13 +1,10 @@
 package com.nobodiiiii.nexus.zone;
 
-import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.nobodiiiii.nexus.bridge.WorldService;
 
 import java.io.IOException;
-import java.util.ArrayList;
-import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
 
@@ -24,30 +21,13 @@ public final class ZoneViewChannel {
         this.instance = instance;
     }
 
-    public boolean publish(ZoneFrameWire.Environment environment) throws IOException {
+    public boolean publish(ZoneEnvironmentWire.Environment environment) throws IOException {
         return publish("zonePostEnvironment", "environment", environment.json());
     }
 
-    public ZoneFrameWire.Environment environmentAfter(long sample) throws IOException {
+    public ZoneEnvironmentWire.Environment environmentAfter(long sample) throws IOException {
         JsonElement result = read("zoneReadEnvironment", sample);
-        return result.isJsonObject() ? ZoneFrameWire.Environment.read(result.getAsJsonObject()) : null;
-    }
-
-    public boolean publishSounds(List<ZoneSoundEvent> sounds) throws IOException {
-        JsonArray batch = new JsonArray();
-        for (ZoneSoundEvent sound : sounds) batch.add(sound.json());
-        JsonObject args = envelope();
-        args.add("sounds", batch);
-        JsonElement result = service.callZone("zonePostSoundBatch", args, UUID.randomUUID());
-        return !result.isJsonNull() && result.getAsBoolean();
-    }
-
-    public List<ZoneSoundEvent.Delivery> soundsAfter(long sequence) throws IOException {
-        List<ZoneSoundEvent.Delivery> result = new ArrayList<ZoneSoundEvent.Delivery>();
-        JsonElement batch = read("zoneReadSoundBatch", sequence);
-        if (batch.isJsonArray())
-            for (JsonElement item : batch.getAsJsonArray()) result.add(ZoneSoundEvent.Delivery.read(item.getAsJsonObject()));
-        return result;
+        return result.isJsonObject() ? ZoneEnvironmentWire.Environment.read(result.getAsJsonObject()) : null;
     }
 
     private boolean publish(String op, String name, JsonObject payload) throws IOException {

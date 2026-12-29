@@ -12,7 +12,7 @@ import net.minecraft.nbt.*;
 /** Captures roots once, preserving nested passengers in the source NBT. */
 final class NativeDynamics {
     static WorldObjects.Actor capture(Entity entity) throws Exception {
-        if (entity instanceof net.minecraft.world.entity.player.Player || entity.isPassenger()) return null;
+        if (entity instanceof net.minecraft.world.entity.player.Player || entity.isPassenger() || ModernTerrain.retained(entity)) return null;
         CompoundTag tag=new CompoundTag();
         if (!saveNativeState(entity,tag)) return null;
         WorldObjects.Actor actor=new WorldObjects.Actor();
@@ -150,10 +150,8 @@ final class NativeDynamics {
 
     private static Entity decode(ServerLevel world,WorldObjects.Actor actor,Evidence proof,ActorArrowAnchor.Terrain terrain) throws Exception {
         ActorNbt view=new ActorNbt(actor,Nexus.VERSION,terrain,(raw,allowUnavailable)-> {
-            CompoundTag stack=ItemTransfer.decode(TagParser.parseTag(raw),ItemTransfer.destination(world));
-            if(!allowUnavailable&&ItemTransfer.ID.equals(stack.getString("id")))
-                throw new IOException("Native actor slot or trade requires its original item");
-            return stack.toString();
+            var item=ModernItems.project(TagParser.parseTag(raw),ItemTransfer.destination(world));
+            return (allowUnavailable ? item.value() : item.requireNative()).toString();
         },NativeStates::vehicleDisplay);
         CompoundTag tag=TagParser.parseTag(view.input());
         boolean potion=NativeProjectileItems.thrownPotion(actor);
@@ -275,7 +273,8 @@ final class NativeDynamics {
             NativeArrowAnchors.Deferred deferred,NativeArrowAnchors.TerrainLookup terrain) throws Exception {
         Map<ChunkKey,Map<UUID,Entity>> existing=new HashMap<>();
         for(Entity entity:world.getAllEntities()) {
-            if(!(entity instanceof net.minecraft.world.entity.player.Player) && !entity.isPassenger() && !entity.isRemoved())
+            if(!(entity instanceof net.minecraft.world.entity.player.Player) && !entity.isPassenger() && !entity.isRemoved()
+                    && !ModernTerrain.retained(entity))
                 existing.computeIfAbsent(location(entity),unused->new HashMap<>()).put(entity.getUUID(),entity);
         }
         Set<ChunkKey> regions=new LinkedHashSet<>(loaded);
@@ -296,6 +295,8 @@ final class NativeDynamics {
                 try { id=UUID.fromString(actor.uuid); }
                 catch(RuntimeException invalid) { hidden.add(actor); continue; }
                 Entity live=nativeRoots.get(id);
+                Entity present = world.getEntity(id);
+                if (present != null && ModernTerrain.retained(present.getRootVehicle())) continue;
                 if(live!=null && proof!=null && proof.unchanged(world,actor,live)) {
                     nativeRoots.remove(id); reused++; continue;
                 }

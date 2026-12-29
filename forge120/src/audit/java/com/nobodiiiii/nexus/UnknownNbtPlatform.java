@@ -12,7 +12,7 @@ final class UnknownNbtPlatform {
         ((MappedRegistry<?>) BuiltInRegistries.ITEM).unfreeze();
         var items = (ForgeRegistry<Item>) ForgeRegistries.ITEMS;
         items.unfreeze();
-        Item item = new Item(new Item.Properties());
+        Item item = new StoredItem();
         items.register(-1, Nexus.UNAVAILABLE_ITEM.getId(), item);
         UnknownNbtTest.bind(Nexus.UNAVAILABLE_ITEM, item);
     }

@@ -22,7 +22,7 @@ public final class TestFiles {
     private static void deleteSnapshot(Path root) throws IOException {
         List<Path> paths;
         try (Stream<Path> entries = Files.walk(root)) {
-            paths = entries.sorted(Comparator.reverseOrder()).toList();
+            paths = entries.sorted(Comparator.reverseOrder()).collect(java.util.stream.Collectors.toList());
         }
         for (Path path : paths) {
             for (int attempt = 0; ; attempt++) {

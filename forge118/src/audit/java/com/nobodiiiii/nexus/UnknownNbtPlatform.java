@@ -15,7 +15,7 @@ final class UnknownNbtPlatform {
         ((MappedRegistry<?>) Registry.ITEM).unfreeze();
         var items = (ForgeRegistry<Item>) ForgeRegistries.ITEMS;
         items.unfreeze();
-        Item item = new Item(new Item.Properties());
+        Item item = new StoredItem();
         items.register(item.setRegistryName(Nexus.UNAVAILABLE_ITEM.getId()));
         UnknownNbtTest.bind(Nexus.UNAVAILABLE_ITEM, item);
     }

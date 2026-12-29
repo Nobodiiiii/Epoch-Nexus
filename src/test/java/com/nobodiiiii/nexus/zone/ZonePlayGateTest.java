@@ -14,8 +14,81 @@ public final class ZonePlayGateTest {
         for (boolean returnedFirst : new boolean[]{false, true})
             for (int release : new int[]{0, 1, 2})
                 for (String key : List.of("ESC", "E", "SCANCODE")) cycle(returnedFirst, release, key);
+        inventory();
         relay();
+        leaveWorld();
         System.out.println("PASS close ordering, held/released/remapped input, two-poll cursor baseline, four ticks and durable exactly-once loan");
+    }
+
+    private static void leaveWorld() {
+        var input = new ZonePlayGate.Devices<String>();
+        var mouse = List.of("left");
+        var key = List.of("ESC", "scan-1");
+        input.event(mouse, true, false, false);
+        input.event(key, true, false, true);
+        input.fence();
+        input.clear();
+        check(input.event(mouse, true, false, false) && input.event(key, true, false, false),
+            "A missing release in the old world cannot suppress the next session's first input");
+    }
+
+    private static void inventory() throws Exception {
+        var root = Files.createTempDirectory("native-inventory-");
+        try {
+            for (boolean reopen : new boolean[]{true, false}) {
+                var gate = new ZonePlayGate();
+                var identity = new ZonePlayGate.Id(UUID.randomUUID(), 4, UUID.randomUUID());
+                var menu = new ZonePlayGate.Screen(identity, 0, 1);
+                var edge = new ZonePlayGate.Edge(10, 4);
+                var loan = new ZoneInventoryLoan(root, identity.interaction(), UUID.randomUUID(), identity.epoch());
+                var initial = new ZoneInventoryLoan.Inventory("same player", 5);
+                var edited = new ZoneInventoryLoan.Inventory("creative choice", 8);
+                loan.offer(initial, edge);
+                check(loan.claimInventory(new ZonePlayGate.Edge(10, 5)) == null, "wrong inventory edge");
+                check(gate.begin(identity) && loan.claimInventory(edge).inventory().equals(initial), "inventory loan");
+                gate.opening(menu);
+                loan.returned(edited, true, 0, reopen);
+                var receipt = loan.read();
+                check(receipt.reopenLocal() == reopen && receipt.inventory().equals(edited) && loan.claim(edge) == null,
+                    "native creative and hotbar return exactly once");
+                gate.returned(identity, receipt.menu());
+                check(!gate.canRelock(), "menu zero still waits for its visible screen to close");
+                gate.closed(menu);
+                check(gate.canRelock(), "native inventory released");
+            }
+            var owner = UUID.randomUUID();
+            var id = UUID.randomUUID();
+            var sender = new ZoneInventoryLoan(root, id, owner, 6);
+            var edge = new ZonePlayGate.Edge(11, 9);
+            var original = new ZoneInventoryLoan.Inventory("before edit", 4);
+            var stable = new ZoneInventoryLoan.Inventory("last settled native inventory", 7);
+            sender.offer(original, edge);
+            try (var peer = new ZoneInventoryLoan(root, id, owner, 6)) {
+                check(peer.claimInventory(edge).inventory().equals(original), "only the native inventory can claim");
+                peer.checkpointInventory(stable);
+                check(sender.recoverInventory() == null && sender.cancel() == null, "a disconnected live screen stays authoritative");
+            }
+            check(sender.recoverInventory().inventory().equals(stable) && sender.recoverInventory() == null,
+                "process loss recovers the last settled inventory exactly once");
+            var worldAction = new ZoneInventoryLoan(root, UUID.randomUUID(), owner, 6);
+            worldAction.offer(original, edge);
+            worldAction.claim(edge);
+            check(worldAction.recoverInventory() == null && worldAction.read().phase() == ZoneInventoryLoan.Phase.CLAIMED,
+                "an incomplete block transaction cannot be rolled back as a screen");
+            var gate = new ZonePlayGate();
+            var identity = new ZonePlayGate.Id(UUID.randomUUID(), 5, UUID.randomUUID());
+            gate.begin(identity);
+            gate.returned(identity, 0);
+            check(gate.canRelock(), "a normal block click without any GUI has no screen to close");
+            gate.clear();
+            check(gate.begin(identity, true) && gate.placing(), "native placement without cursor transfer");
+            gate.returned(identity, 0);
+            check(!gate.blocked(), "no GUI cooldown after a placement");
+            gate.begin(identity, true);
+            gate.opening(new ZonePlayGate.Screen(identity, 8, 1));
+            gate.returned(identity, 8);
+            check(gate.blocked() && !gate.placing() && !gate.canRelock(), "a real menu still requires a close receipt");
+        } finally { com.nobodiiiii.nexus.bridge.TestFiles.deleteTree(root); }
     }
 
     private static void cycle(boolean returnedFirst, int release, String closeKey) throws Exception {

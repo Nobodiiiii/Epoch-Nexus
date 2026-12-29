@@ -44,6 +44,24 @@ public final class ZoneNativeCamera {
         return nativeProjection;
     }
 
+    // Border and selection geometry are part of the paired world. Scope their
+    // matrices to the overlay draw; never mutate the input camera or the player.
+    static void withView(com.nobodiiiii.nexus.zone.ZoneCameraMath.CameraFramePacket view, PoseStack pose, Runnable draw) {
+        pose.pushPose();
+        com.mojang.blaze3d.systems.RenderSystem.backupProjectionMatrix();
+        try {
+            var projection = new Matrix4f();
+            projection.load(FloatBuffer.wrap(view.transform.projection()));
+            com.mojang.blaze3d.systems.RenderSystem.setProjectionMatrix(projection);
+            pose.last().pose().load(FloatBuffer.wrap(view.transform.view()));
+            pose.last().normal().load(FloatBuffer.wrap(view.transform.normal()));
+            draw.run();
+        } finally {
+            com.mojang.blaze3d.systems.RenderSystem.restoreProjectionMatrix();
+            pose.popPose();
+        }
+    }
+
     public static void align(PoseStack pose, Matrix4f projection) {
         if (ZoneCameraClient.shouldPublishView()) {
             var projectionValues = new float[16];

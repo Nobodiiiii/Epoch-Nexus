@@ -13,7 +13,7 @@ public final class SnowballPayload {
     private static final String DISPLAY = "@snowball_display";
     private static final String LEGACY_OWNER_NAME = "@snowball_owner_name";
     private static final String UNOWNED_LEFT = "@snowball_unowned_left";
-    private static final List<String> VERSIONS = Arrays.asList("1.7.10", "1.12.2", "1.16.5", "1.18.2", "1.20.1");
+    private static final List<String> VERSIONS = GameVersion.CODECS;
     private static final List<String> TILES = Arrays.asList("xTile", "yTile", "zTile", "inTile", "inGround");
     private static final List<String> LEGACY_FIELDS = Arrays.asList("xTile", "yTile", "zTile", "inTile", "inGround", "shake", "ownerName");
 
@@ -222,6 +222,6 @@ public final class SnowballPayload {
 
     private static boolean legacy(String version) { return oldest(version) || "1.12.2".equals(version); }
     private static boolean oldest(String version) { return "1.7.10".equals(version); }
-    private static boolean shotField(String version) { return "1.18.2".equals(version) || "1.20.1".equals(version); }
+    private static boolean shotField(String version) { return GameVersion.supports(version, GameVersion.Feature.PROJECTILE_SHOT); }
     private static String archive(String version) { return "@snowball_" + version; }
 }

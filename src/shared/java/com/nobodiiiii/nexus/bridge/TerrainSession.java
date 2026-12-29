@@ -35,20 +35,38 @@ public abstract class TerrainSession<C> {
     public ChunkWriteQueue writes;
     public long detachedBytes;
     public int peakDetached;
-    private final LinkedHashMap<ChunkKey,SectionEvidence> evidence=new LinkedHashMap<>(32,.75f,true);
+    // Sparse writes are read back as a single column. Bound its aggregate size
+    // with the last acknowledged capture plus all replacement sections. A full
+    // capture below resolves any overcount from replaced data or shared states.
+    private record Baseline(SectionEvidence sections,long revision,long palette,long payload) {
+        static Baseline measure(ChunkSnapshot capture,long revision,Baseline prior) {
+            long states=capture.parts==null ? 0 : prior.palette;
+            long entities=capture.parts==null ? 0 : prior.payload;
+            for (ChunkSnapshot part : capture.parts==null ? Collections.singletonList(capture) : capture.parts) {
+                for (String value:part.palette) states+=value.length();
+                for (String value:part.blockEntities.values()) entities+=value.length();
+            }
+            return new Baseline(capture.nativeEvidence,revision,states,entities);
+        }
+        boolean fits() {
+            return palette<=ChunkSnapshot.MAX_PALETTE_CHARS && payload<=ChunkSnapshot.MAX_PAYLOAD_CHARS;
+        }
+    }
+    private final LinkedHashMap<ChunkKey,Baseline> evidence=new LinkedHashMap<>(32,.75f,true);
     private final Set<ChunkKey> runtimeTerrainChanges = new HashSet<>();
     private long evidenceBytes;
     private long nextHandoffCapture;
     protected abstract ChunkSnapshot captureSection(C chunk,Projection projection,int section) throws Exception;
-    private void remember(ChunkKey key, SectionEvidence value) {
-        SectionEvidence old=evidence.remove(key);
-        if(old!=null) evidenceBytes-=old.bytes;
-        if(value==null || value.bytes>8L*1024*1024) return;
-        Iterator<SectionEvidence> rest=evidence.values().iterator();
+    private void remember(ChunkKey key,long revision,ChunkSnapshot capture) {
+        Baseline old=evidence.remove(key);
+        if(old!=null) evidenceBytes-=old.sections.bytes;
+        var value=capture.nativeEvidence;
+        if(value==null || value.bytes>8L*1024*1024 || capture.parts!=null && old==null) return;
+        Iterator<Baseline> rest=evidence.values().iterator();
         while(rest.hasNext() && (evidence.size()>=128 || evidenceBytes+value.bytes>16L*1024*1024)) {
-            evidenceBytes-=rest.next().bytes;rest.remove();
+            evidenceBytes-=rest.next().sections.bytes;rest.remove();
         }
-        evidence.put(key,value); evidenceBytes+=value.bytes;
+        evidence.put(key,Baseline.measure(capture,revision,old)); evidenceBytes+=value.bytes;
     }
 
     protected abstract ChunkKey key(C chunk);
@@ -60,7 +78,7 @@ public abstract class TerrainSession<C> {
     public final void becomeWriter(ChunkStore.Lease next) {
         lease = next;
         writes = new ChunkWriteQueue(store, lease, MAX_LOADED, (key, revision, capture) -> {
-            remember(key,capture.nativeEvidence);
+            remember(key,revision,capture);
             Resident<C> resident = loaded.get(key);
             if (resident != null) resident.projection.revision = revision;
             if (!writes.isPending(key)) {
@@ -125,8 +143,9 @@ public abstract class TerrainSession<C> {
         if (projection.revision > 0 && !writes.isPending(key)) return;
         // Legacy derived block shapes depend on adjacent columns as well as their serialized section.
         SectionEvidence current = proof == null ? null : proof.get();
+        Baseline base=evidence.get(key);
         BitSet dirty=runtimeChanged || current==null || writes.hasCapture(key) || projection.revision==0
-                ? null : current.changed(evidence.get(key));
+                || base==null || base.revision!=projection.revision ? null : current.changed(base.sections);
         if (dirty != null && projection.residual != null)
             projection.residual.includeEditedSections(dirty, current.first, current.end);
         writes.saved(key,projection.revision,selected -> {
@@ -138,6 +157,7 @@ public abstract class TerrainSession<C> {
                 captured.sourceInstance=System.getProperty("nexus.instanceId","");
                 captured.parts=new ArrayList<>();
                 for(int i=dirty.nextSetBit(0);i>=0;i=dirty.nextSetBit(i+1)) captured.parts.add(captureSection(chunk,projection,current.first+i));
+                if (!Baseline.measure(captured,projection.revision,base).fits()) captured=captureNative(chunk,projection);
             }
             captured.nativeEvidence=current;
             return captured;

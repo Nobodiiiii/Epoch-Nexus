@@ -95,7 +95,7 @@ public final class BlockPayloads {
                 || EndGatewayPayloads.supported(version) && EndGatewayPayloads.ID.equals(id)
                 || ArchaeologyPayloads.supported(version) && (ArchaeologyPayloads.isTile(tileId)
                         || unknown && ArchaeologyPayloads.isBlockItem(id))
-                || "1.20.1".equals(version) && "minecraft:chiseled_bookshelf".equals(id)
+                || GameVersion.supports(version, GameVersion.Feature.CHISELED_BOOKSHELVES) && "minecraft:chiseled_bookshelf".equals(id)
                 || unknown && PERSISTENT_TILES.contains(persistentTileForState(id));
     }
 
@@ -120,7 +120,7 @@ public final class BlockPayloads {
     public static String placeholderPayload(ChunkSnapshot source, int index) {
         String payload=source.originalPayload(index);
         String version=source.versionAt(index);
-        if(payload.isEmpty()||!CookingPayloads.knownVersion(version)
+        if(payload.isEmpty()||GameVersion.supports(version, GameVersion.Feature.ITEM_COMPONENTS)||!CookingPayloads.knownVersion(version)
                 ||source.appearanceSources.containsKey(Integer.toString(index)))return payload;
         try {
             SnbtFields tag=SnbtFields.parse(payload);
@@ -198,6 +198,13 @@ public final class BlockPayloads {
         if(!s.has("NexusLegacyVersion"))name=ShulkerPayloads.canonicalId(name);
         SnbtFields n=payload==null?null:SnbtFields.parse(payload);String id=n==null?"":n.get("id");boolean old=legacy(target);
         boolean canonical=target.equals("canonical");
+        // Registry-bound block entity components stay opaque outside their native version.
+        if (n != null && (n.has("NexusNativeVersion") || GameVersion.supports(source, GameVersion.Feature.ITEM_COMPONENTS)
+                || GameVersion.supports(target, GameVersion.Feature.ITEM_COMPONENTS))) {
+            if (canonical || target.equals(n.get("NexusNativeVersion")) && (source == null || target.equals(source)))
+                return new Pair(state, payload);
+            return Pair.reject(state, payload);
+        }
         if(n!=null&&n.has(SOURCE_VERSION)&&(PERSISTENT_TILES.contains(id)||WHOLE_BLOCK_TILES.contains(id))) {
             if(canonical)return new Pair(state,payload);
             String origin=n.get(SOURCE_VERSION);

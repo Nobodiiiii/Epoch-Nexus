@@ -31,7 +31,7 @@ public final class ActorEffects {
             return;
         }
         boolean oldest = "1.7.10".equals(target), legacy = oldest || "1.12.2".equals(target);
-        boolean newest = "1.20.1".equals(target);
+        boolean newest = GameVersion.supports(target, GameVersion.Feature.INTEGER_EFFECT_IDS);
         List<String> output = new ArrayList<>(effects.size());
         for (Map.Entry<String, String> entry : effects.entrySet()) {
             String id = entry.getKey();

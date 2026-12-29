@@ -11,6 +11,7 @@ import net.minecraft.client.ToggleKeyMapping;
 import net.minecraft.client.multiplayer.ClientPacketListener;
 import net.minecraft.client.player.KeyboardInput;
 import net.minecraft.client.player.LocalPlayer;
+import net.minecraft.client.renderer.GameRenderer;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.nbt.NbtIo;
@@ -21,6 +22,7 @@ import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.PacketFlow;
 import net.minecraft.network.protocol.game.ClientboundPlayerPositionPacket;
 import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket;
+import net.minecraft.network.protocol.game.ServerboundPlayerCommandPacket;
 import net.minecraft.network.syncher.EntityDataAccessor;
 import net.minecraft.network.syncher.SynchedEntityData;
 import net.minecraft.world.entity.Entity;
@@ -54,6 +56,7 @@ import static org.lwjgl.glfw.GLFW.*;
 /** Real mapped packets, player and key bindings on detached clients and servers. */
 final class ZoneMovementHandoffTest {
     static void run() throws Exception {
+        ZoneMovementAudit.main(new String[0]);
         bindForgeAttributes();
         var level = EndDragonFightFixtureLevel.create(83L);
         PearlPlayerFixturePlatform.survivalSettings(level);
@@ -82,9 +85,24 @@ final class ZoneMovementHandoffTest {
         ZonePlayerKinematics.restore(server, run);
         check(server.isSprinting() && speed(server, run), "目标服务端还原精确三维速度与疾跑");
         ZoneNativeInput.applyArrival(player, options, false, true, physical::contains);
+        check(!ZoneNativeInput.readyToPresent(2), "位置包到达后，运动状态恢复前不能发布旁观者视角");
         check(ZoneNativeInput.holdLocalTick() && player.getDeltaMovement().equals(Vec3.ZERO) && !options.keyUp.isDown(),
             "焦点未切入时，原生 AI tick 仍被冻结，按键尚未接续");
         ZoneNativeInput.applyArrival(player, options, true, true, physical::contains);
+        check(ZoneNativeInput.preparePresentation(minecraft, 2) && !ZoneNativeInput.preparePresentation(minecraft, 2),
+            "渲染器只在到达后初始化一次，后续疾跑视野仍由游戏更新");
+        var renderer = NativeProjectileTest.allocate(GameRenderer.class);
+        set(GameRenderer.class, renderer, "oldFov", 1f);
+        set(GameRenderer.class, renderer, "fov", 1.15f);
+        float running = ZoneCameraClient.viewModifier(renderer, .5f);
+        check(Math.abs(running - 1.075f) < .00001f, "交接使用已显示的插值倍率");
+        for (float value : new float[] {1f, running, 1.1f, 1.15f, .8f}) {
+            ZoneCameraClient.restoreModifier(renderer, 1.1f);
+            ZoneCameraClient.restoreModifier(renderer, value);
+            for (float partial : new float[] {0f, .25f, .8f, 1f})
+                check(ZoneCameraClient.viewModifier(renderer, partial) == value, "上一帧的旁观飞行倍率不能混入新视角");
+        }
+        System.out.println("PASS 步行、疾跑、飞行的交接首帧视野连续");
         check(!ZoneNativeInput.holdLocalTick() && speed(player, run) && player.isSprinting() && player.getX() == 16.13,
             "绝对位置包后、首个原生 tick 前恢复速度和疾跑");
         checkObserverPlacement(level, player, server, connection, true);
@@ -94,7 +112,25 @@ final class ZoneMovementHandoffTest {
         nativeKeyboardTick(player.input);
         check(player.input.up && player.input.forwardImpulse > 0 && player.input.jumping && player.isSprinting(),
             "首轮原生 KeyboardInput.tick 保留疾跑所需前进输入");
-        ZoneNativeInput.reconcileHeld(true, physical::contains);
+        var placement = new com.nobodiiiii.nexus.zone.ZonePlayGate.Id(UUID.randomUUID(), 2, UUID.randomUUID());
+        check(ZoneInputRouter.opening(placement, true) && ZoneInputRouter.blocked() && ZoneInputRouter.movementAllowed(),
+            "放置待回执时保留移动，拦截重复交互");
+        check(ZoneServerWake.movement(new ServerboundMovePlayerPacket.Pos(16.4, 70, 3.4, true))
+            && ZoneServerWake.movement(new ServerboundPlayerCommandPacket(player, ServerboundPlayerCommandPacket.Action.STOP_SPRINTING))
+            && ZoneServerWake.movement(new ServerboundPlayerCommandPacket(player, ServerboundPlayerCommandPacket.Action.RELEASE_SHIFT_KEY))
+            && !ZoneServerWake.movement(new ServerboundPlayerCommandPacket(player, ServerboundPlayerCommandPacket.Action.OPEN_INVENTORY)),
+            "放置期间只允许原生移动状态通过背包写权限制");
+        check(ZoneInputRouter.placementInput(options, options.keyUp.getKey(), 23, GLFW_PRESS, 0)
+            && ZoneInputRouter.placementInput(options, options.keyUp.getKey(), 23, GLFW_RELEASE, 0)
+            && !ZoneInputRouter.placementInput(options, options.keyUse.getKey(), 0, GLFW_PRESS, 0)
+            && ZoneInputRouter.placementInput(options, options.keyUse.getKey(), 0, GLFW_RELEASE, 0),
+            "放置期间按键改绑、移动和松开仍生效，不能触发额外点击");
+        ZoneNativeInput.reconcileHeld(ZoneInputRouter.movementAllowed(), physical::contains);
+        nativeKeyboardTick(player.input);
+        check(player.input.up && player.input.forwardImpulse > 0 && player.isSprinting() && speed(player, run),
+            "跨界放置不丢前进、疾跑和原有速度");
+        ZoneInputRouter.returned(placement, 0);
+        check(!ZoneInputRouter.blocked() && ZoneInputRouter.movementAllowed(), "无菜单放置结束无需重置按键");
         check(options.keyUp.isDown() && options.keyAttack.isDown(), "物理键持续按住时保持");
         physical.remove(options.keyUp.getKey());
         ZoneNativeInput.reconcileHeld(true, physical::contains);
@@ -127,7 +163,29 @@ final class ZoneMovementHandoffTest {
         var glide = new ZonePlayerMotion(0.9, -0.24, -0.54, 0, "FALL_FLYING", FALL_FLYING);
         arrival(minecraft, listener, 4, 16.4, glide);
         ZonePlayerKinematics.restore(server, glide);
-        ZoneNativeInput.applyArrival(player, options, true, true, physical::contains);
+        try (var sync = new ZoneFrameSync(null)) {
+            var layout = new com.nobodiiiii.nexus.zone.ZoneFrameWire.RenderLayout(1, 1, 32, 32);
+            var box = com.nobodiiiii.nexus.zone.ZoneBounds.blockBox(0, 64, 0, 15, 79, 15);
+            set(ZoneFrameSync.class, sync, "config", new ZoneFrameSync.Config(layout, box, 4, 0, null, 1, 1));
+            set(ZoneFramePresenter.class, null, "attached", sync);
+            set(ZoneFramePresenter.class, null, "windowHandoff", new ZoneWindowHandoff(sync, false));
+            check(!ZoneFramePresenter.blocksInput(), "没有挂载世界时不能锁住标题界面");
+            minecraft.level = NativeProjectileTest.allocate(net.minecraft.client.multiplayer.ClientLevel.class);
+            check(ZoneFramePresenter.receivingHandoff() && ZoneFramePresenter.blocksInput()
+                    && ZoneInputRouter.blocked() && !ZoneInputRouter.beforeGrab() && !ZoneInputRouter.movementAllowed(),
+                "已获权但尚未交接窗口时不能抓取鼠标或接受本地输入");
+            minecraft.level = null;
+            ZoneNativeInput.applyArrival(player, options, true, false, physical::contains);
+            check(!ZoneNativeInput.readyToPresent(4) && ZoneNativeInput.preparePresentation(minecraft, 4)
+                    && ZoneNativeInput.readyToPresent(4) && ZoneNativeInput.holdLocalTick(),
+                "接管前可以发布已恢复的视角，后台空输入不能消耗玩家速度");
+            ZoneNativeInput.acceptHeld(null);
+            check(!ZoneNativeInput.holdLocalTick() && speed(player, glide), "焦点到达当帧即可带原速度接续移动");
+        } finally {
+            minecraft.level = null;
+            set(ZoneFramePresenter.class, null, "windowHandoff", null);
+            set(ZoneFramePresenter.class, null, "attached", null);
+        }
         check(server.isFallFlying() && player.isFallFlying() && player.getPose() == Pose.FALL_FLYING && speed(player, glide),
             "双端鞘翅状态和滑翔速度恢复");
         WorldAccess.zonePlayerOwner(false);
@@ -294,7 +352,7 @@ final class ZoneMovementHandoffTest {
         if (!condition) throw new AssertionError(message);
     }
 
-    private static void bindForgeAttributes() throws ReflectiveOperationException {
+    static void bindForgeAttributes() throws ReflectiveOperationException {
         var field = net.minecraftforge.common.ForgeMod.class.getDeclaredField("ATTRIBUTES");
         field.setAccessible(true);
         Object attributes = field.get(null);

@@ -74,6 +74,10 @@ final class ZoneHeldKeys {
 
     static void clearBinding(KeyMapping binding) {
         setDown(binding, false);
+        clearClicks(binding);
+    }
+
+    static void clearClicks(KeyMapping binding) {
         try { Binding.CLICKS.setInt(binding, 0); }
         catch (IllegalAccessException failure) { throw new IllegalStateException("无法清理原生按键边沿", failure); }
     }
@@ -88,12 +92,13 @@ final class ZoneHeldKeys {
         else if (action == GLFW_PRESS) SCANS.add(scan);
     }
 
-    static boolean physicallyDown(InputConstants.Key key) {
-        return localDown(key);
+    static boolean localDown(InputConstants.Key key) {
+        return !ZoneInputRouter.waiting(key) && physicallyDown(key);
     }
 
-    static boolean localDown(InputConstants.Key key) {
-        if (ZoneInputRouter.waiting(key)) return false;
+    // A device fence consumes edges, including releases. Borrowed movement
+    // still follows physical state without replaying a click or toggle.
+    static boolean physicallyDown(InputConstants.Key key) {
         var client = net.minecraft.client.Minecraft.getInstance();
         long window = client.getWindow().getWindow();
         int code = key.getValue();

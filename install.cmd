@@ -11,13 +11,13 @@ if errorlevel 1 (
     set "PS_EXE=pwsh.exe"
 )
 
-echo 正在校验并安装 Epoch Nexus，请保持两个 Forge 实例关闭。
+echo 正在校验并安装 Epoch Nexus，请保持所有目标实例关闭。
 "%PS_EXE%" -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\install_releases.ps1" %*
 set "EXIT_CODE=%ERRORLEVEL%"
 
 echo.
 if "%EXIT_CODE%"=="0" (
-    echo 1.18.2-Forge 和 1.20.1-Forge 均已安装并通过校验。
+    echo 本机目标实例均已安装并通过校验。
 ) else (
     echo 安装未全部完成，请查看上方提示。
 )

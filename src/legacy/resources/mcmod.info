@@ -1,0 +1,11 @@
+[
+  {
+    "modid": "epoch_nexus",
+    "name": "Epoch Nexus",
+    "version": "${nexusVersion}",
+    "mcversion": "${gameVersion}",
+    "description": "Play two Minecraft versions in one private single-player Overworld. Requires two local clients on Windows x64. 在同一个单人主世界中游玩两个 Minecraft 版本。需在 Windows x64 上运行两个客户端，且不向局域网开放世界。",
+    "authorList": ["Nobodiiiii"],
+    "license": "PolyForm Shield 1.0.0"
+  }
+]

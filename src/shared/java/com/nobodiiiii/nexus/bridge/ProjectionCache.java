@@ -29,27 +29,41 @@ public final class ProjectionCache {
         String code = code(adapter); return code == null ? null : code + ":" + rulesVersion;
     }
 
+    static synchronized Path archivePath(Class<?> adapter) throws Exception {
+        Supplier<Path> installedArchive = ARCHIVES.get(adapter);
+        Path archive;
+        if (installedArchive != null) archive = installedArchive.get().toAbsolutePath();
+        else {
+            CodeSource source = adapter.getProtectionDomain().getCodeSource();
+            if (source == null) throw new IOException("Missing adapter origin");
+            URL url = source.getLocation();
+            if ("jar".equalsIgnoreCase(url.getProtocol())) url = ((JarURLConnection)url.openConnection()).getJarFileURL();
+            archive = Paths.get(url.toURI());
+        }
+        if (!Files.isRegularFile(archive)) throw new IOException("Install the adapter to enable native cache reuse");
+        return archive;
+    }
+
+    static byte[] digest(Path jar) throws IOException, NoSuchAlgorithmException {
+        MessageDigest contents = MessageDigest.getInstance("SHA-256");
+        try (var stream = Files.newInputStream(jar)) {
+            byte[] buffer = new byte[64 * 1024];
+            for (int read; (read = stream.read(buffer)) >= 0;) contents.update(buffer, 0, read);
+        }
+        return contents.digest();
+    }
+
     private static synchronized String code(Class<?> adapter) {
         if (CODE.containsKey(adapter)) return CODE.get(adapter);
         try {
-            Supplier<Path> installedArchive = ARCHIVES.get(adapter);
-            Path archive;
-            if (installedArchive != null) archive = installedArchive.get().toAbsolutePath();
-            else {
-                CodeSource source = adapter.getProtectionDomain().getCodeSource();
-                if (source == null) throw new IOException("Missing adapter origin");
-                URL url = source.getLocation();
-                if ("jar".equalsIgnoreCase(url.getProtocol())) url = ((JarURLConnection)url.openConnection()).getJarFileURL();
-                archive = Paths.get(url.toURI());
-            }
-            if (!Files.isRegularFile(archive)) throw new IOException("Install the adapter to enable native cache reuse");
+            Path archive = archivePath(adapter);
             String digest = modsDigest(archive.getParent());
             CODE.put(adapter, digest);
             return digest;
         } catch (Exception error) {
             // Recompute from authority normally; failure of an optimization must not stop loading.
             CODE.put(adapter, null);
-            System.err.println("[Epoch Nexus] Native terrain cache disabled for " + adapter.getName() + ": " + error);
+            NexusLog.WARNING.log("Native terrain cache disabled for " + adapter.getName() + ": " + error);
             return null;
         }
     }
@@ -60,12 +74,7 @@ public final class ProjectionCache {
             for (Path jar : jars.filter(path -> Files.isRegularFile(path) && path.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".jar")).sorted().toList()) {
                 identity.update(jar.getFileName().toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
                 identity.update((byte) 0);
-                MessageDigest contents = MessageDigest.getInstance("SHA-256");
-                try (var stream = Files.newInputStream(jar)) {
-                    byte[] buffer = new byte[64 * 1024];
-                    for (int read; (read = stream.read(buffer)) >= 0;) contents.update(buffer, 0, read);
-                }
-                identity.update(contents.digest());
+                identity.update(digest(jar));
             }
         }
         return HexFormat.of().formatHex(identity.digest());

@@ -2,7 +2,7 @@ package com.nobodiiiii.nexus.runtime;
 
 import com.google.gson.*;
 import com.nobodiiiii.nexus.zone.ZoneControlChannel;
-import com.nobodiiiii.nexus.zone.ZoneFrameWire;
+import com.nobodiiiii.nexus.zone.ZoneEnvironmentWire;
 import com.nobodiiiii.nexus.zone.ZoneMotionSignal;
 
 import java.io.IOException;
@@ -17,7 +17,6 @@ import static com.nobodiiiii.nexus.runtime.WorldJson.*;
 public final class WorldAuthority implements AutoCloseable {
     private static final Set<String> CONTROL = Set.of("sendCommand", "nextCommand", "postStatus", "getStatus",
         "openPeerChannel", "closePeerChannel", "clearZoneView");
-    private static final Set<String> PUBLISH = Set.of("definition", "save", "restore", "transfer");
     private static final Set<String> VIEW_CHANGES = Set.of("zonePlayerStep", "zoneEvacuate", "zoneRemountPlayer", ZonePreparedHandoff.COMMIT,
         "zoneDegrade", "zoneReopen", "zoneRestoreMainPlayer", "zoneBeginUnlock", "zoneArchive", "zoneAbortCreate", "zoneActivate", "zoneCancelActivation",
         "zoneAppendColumn", "zoneUndoAppend", "zoneRemoveColumn");
@@ -29,20 +28,12 @@ public final class WorldAuthority implements AutoCloseable {
 
     public WorldAuthority(Path root, String world) throws IOException {
         this.root = root;
-        WorldStore.initialize(root, world);
-        keepOpen = WorldStore.connect(root);
-        if (!java.nio.file.Files.isRegularFile(root.resolve("published-view.json"))) {
-            try { publishView(keepOpen); }
-            catch (IOException | RuntimeException failed) {
-                keepOpen.close();
-                throw failed;
-            }
-        }
+        keepOpen = WorldStore.open(root, world);
     }
 
     public static boolean control(String operation) {
         return CONTROL.contains(operation) || ZoneMotionSignal.relayed(operation) || ZoneControlChannel.relayed(operation)
-            || ZoneFrameWire.relayed(operation) || operation.equals("zoneWriteMetrics");
+            || ZoneEnvironmentWire.relayed(operation) || operation.equals("zoneWriteMetrics");
     }
 
     public JsonElement call(String op, JsonObject args, String id) throws IOException {
@@ -61,20 +52,20 @@ public final class WorldAuthority implements AutoCloseable {
             if (op.equals("closePeerChannel")) zoneViews.unbind(string(args, "session"));
             if (CONTROL.contains(op) || ZoneMotionSignal.relayed(op) || ZoneControlChannel.relayed(op))
                 return mailboxes.dispatch(op, args);
-            if (ZoneFrameWire.relayed(op)) return zoneViews.dispatch(op, args);
+            if (ZoneEnvironmentWire.relayed(op)) return zoneViews.dispatch(op, args);
             try (var db = WorldStore.connect(root, lanes)) {
+                if (op.equals("projectionDefinition")) return WorldDefinition.current(db);
                 if (op.equals("zoneBindView") || op.equals("zoneBindPreview")) return zoneViews.bind(db, args, op.equals("zoneBindPreview"));
                 JsonElement result = WorldStore.operate(db, op, args, id, null);
-                if (op.equals(ZonePreparedHandoff.COMMIT) && db.appendTiming() != null) {
-                    var timing = db.appendTiming();
-                    result.getAsJsonObject().add("journal", object("begin", timing.encodeAt(), "durable", timing.durableAt(),
-                        "queueNanos", timing.acquiredAt() - timing.queuedAt(), "validationNanos", timing.encodeAt() - timing.acquiredAt(),
-                        "encodeNanos", timing.appendAt() - timing.encodeAt(), "appendNanos", timing.forceAt() - timing.appendAt(),
-                        "forceNanos", timing.durableAt() - timing.forceAt()));
+                if (com.nobodiiiii.nexus.Features.DETAILS && op.equals(ZonePreparedHandoff.COMMIT) && db.commitTiming() != null) {
+                    var timing = db.commitTiming();
+                    result.getAsJsonObject().add("commitTiming", object("begin", timing.validatedAt(), "committed", timing.committedAt(),
+                        "queueNanos", timing.acquiredAt() - timing.queuedAt(), "validationNanos", timing.validatedAt() - timing.acquiredAt(),
+                        "commitNanos", timing.committedAt() - timing.validatedAt()));
                 }
                 if (VIEW_CHANGES.contains(op)) zoneViews.revalidate(db);
-                if (PUBLISH.contains(op) && !(op.equals("transfer") && flag(args, "hot")))
-                    synchronized (this) { publishView(db); }
+                if ((op.equals("save") || op.equals("zoneCheckpointScope")) && flag(args, "nativeSave"))
+                    db.checkpoint();
                 return result;
             }
         } catch (UncheckedIOException failed) {
@@ -91,30 +82,6 @@ public final class WorldAuthority implements AutoCloseable {
     }
 
     @Override public void close() { keepOpen.close(); }
-    private void publishView(JournalTables db) throws IOException {
-        JsonObject view = db.transaction(false, () -> {
-            JournalTables.Row row = db.row("SELECT id,selected,definition FROM @world");
-            if (row == null || row.bytes(2) == null || row.bytes(2).length == 0) return null;
-            JsonObject definition = parse(row.bytes(2)).getAsJsonObject();
-            String selected = row.string(1);
-            JsonObject snapshot = null;
-            if (selected != null && !selected.isEmpty()) {
-                WorldStore.Checkpoint saved = WorldStore.findCheckpoint(db, selected);
-                snapshot = compressed(saved.snapshot()).getAsJsonObject();
-                definition = WorldDefinition.overlay(definition, snapshot.getAsJsonObject("settings").getAsJsonObject("values"));
-            }
-            JsonObject result = object("worldId", row.string(0), "checkpoint", selected, "definition", definition);
-            if (snapshot != null) {
-                JsonObject player = new JsonObject();
-                for (String key : List.of("dimension", "x", "y", "z"))
-                    if (snapshot.has(key)) player.add(key, snapshot.get(key));
-                result.add("player", player);
-                result.add("version", get(snapshot, "version"));
-            }
-            return result;
-        });
-        if (view != null) AtomicFiles.atomicBytes(root.resolve("published-view.json"), encode(view));
-    }
 
     private static final class Mailboxes {
         private record ChannelId(String session, String instance, String peer) {}

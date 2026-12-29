@@ -1,0 +1,20 @@
+plugins {
+    id 'java-library'
+    id 'com.gtnewhorizons.retrofuturagradle' version '1.4.9'
+}
+
+ext.gameVersion = '1.7.10'
+ext.forgeVersion = '10.13.4.1614'
+minecraft { mcVersion.set('1.7.10') }
+apply from: '../gradle/legacy.gradle'
+
+// Our manifest opts out of LWJGL3ify's GL remapper. Keep OpenGL/WGL native,
+// but bind input and display calls to the SDL implementation. The old Display
+// class is a stub that throws even for sync() on the title screen.
+tasks.named('reobfJar').configure {
+    extraSrgEntries.addAll([
+        'CL: org/lwjgl/input/Mouse org/lwjglx/input/Mouse',
+        'CL: org/lwjgl/input/Keyboard org/lwjglx/input/Keyboard',
+        'CL: org/lwjgl/opengl/Display org/lwjglx/opengl/Display'
+    ])
+}

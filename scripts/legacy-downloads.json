@@ -1,0 +1,34 @@
+{
+  "+unimixins-all-1.7.10-0.3.1.jar": {
+    "sha256": "ad0ea4f92daf7bf7ec5c10e16258425e47929126954aea5d80df69ce26cd7318",
+    "url": "https://github.com/LegacyModdingMC/UniMixins/releases/download/0.3.1/%2Bunimixins-all-1.7.10-0.3.1.jar"
+  },
+  "Cleanroom-MMC-instance-0.4.4-alpha.zip": {
+    "sha256": "bc234d9fe9ddde14ec21eb045f6c8960b49d0df530e6afec74a105650de7e247",
+    "url": "https://github.com/CleanroomMC/Cleanroom/releases/download/0.4.4-alpha/Cleanroom-MMC-instance-0.4.4-alpha.zip"
+  },
+  "angelica-2.2.54.jar": {
+    "sha256": "b9edf95306e3e45cad8e5a3ac0081ee7386198e1d0256273b406199a02d3720e",
+    "url": "https://github.com/GTNewHorizons/Angelica/releases/download/2.2.54/angelica-2.2.54.jar"
+  },
+  "cleanroom-0.6.11-alpha.zip": {
+    "sha256": "a6c0d565f30d938327dcc037a155269db00c4ea6afdbcaf51cd63d5e52ea9479",
+    "url": "https://github.com/CleanroomMC/Cleanroom/releases/download/0.6.11-alpha/cleanroom-0.6.11-alpha.zip"
+  },
+  "cleanroom-0.7.20-alpha.zip": {
+    "sha256": "faf6a83b785365f1e23d30a443be1d3cfa92b8d03d25eeb416296f45b087d937",
+    "url": "https://github.com/CleanroomMC/Cleanroom/releases/download/0.7.20-alpha/cleanroom-0.7.20-alpha.zip"
+  },
+  "gtnhlib-0.12.16.jar": {
+    "sha256": "c367de7718056c8cb32fffdf298592ce5f12b3461bc5e87c9c374f67c6e4332c",
+    "url": "https://github.com/GTNewHorizons/GTNHLib/releases/download/0.12.16/gtnhlib-0.12.16.jar"
+  },
+  "lwjgl3ify-3.1.0-multimc.zip": {
+    "sha256": "c4f4b44c6dcbdde256d796ea88b578b442fddbb04858155f58b38ebd57660eba",
+    "url": "https://github.com/GTNewHorizons/lwjgl3ify/releases/download/3.1.0/lwjgl3ify-3.1.0-multimc.zip"
+  },
+  "lwjgl3ify-3.1.0.jar": {
+    "sha256": "ca1b5a8cbc2312189b722e0352f7eea22247ac8bfc639bdd5de3313071baf0c1",
+    "url": "https://github.com/GTNewHorizons/lwjgl3ify/releases/download/3.1.0/lwjgl3ify-3.1.0.jar"
+  }
+}

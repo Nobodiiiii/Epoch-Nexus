@@ -25,7 +25,6 @@ public final class NativeField {
     }
 
     public static void warn(String feature,Throwable cause) {
-        if(REPORTED.add(feature))java.util.logging.Logger.getLogger("Epoch Nexus").log(
-                java.util.logging.Level.WARNING,"Native access unavailable for "+feature,cause);
+        if(REPORTED.add(feature))NexusLog.WARNING.log("Native access unavailable for "+feature,cause);
     }
 }

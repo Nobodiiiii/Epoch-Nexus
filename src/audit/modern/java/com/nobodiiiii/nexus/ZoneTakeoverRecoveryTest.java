@@ -12,7 +12,6 @@ import java.io.IOException;
 import java.net.ServerSocket;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.Comparator;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CompletionException;
@@ -27,12 +26,11 @@ import static com.nobodiiiii.nexus.runtime.AtomicFiles.objectOf;
 /** Drives the production coordinator with journal storage and two simulated native command endpoints. */
 public final class ZoneTakeoverRecoveryTest {
     public static void main(String[] args) throws Exception {
+        ZoneLocalSession.install(ModernSessionPlatform.INSTANCE);
         Path root = Files.createTempDirectory(Path.of("."), "nexus-takeover-recovery-").toRealPath();
         try { retry(root); }
         finally {
-            try (var paths = Files.walk(root)) {
-                for (Path path : paths.sorted(Comparator.reverseOrder()).toList()) Files.delete(path);
-            }
+            com.nobodiiiii.nexus.bridge.TestFiles.deleteTree(root);
         }
     }
 
@@ -70,13 +68,15 @@ public final class ZoneTakeoverRecoveryTest {
             service.callZoneAsWriter("host", "zoneDegrade", args, UUID.randomUUID());
 
             try (var host = new ZoneCoordinator(world, "host", "fixture", player)) {
+                check(host.storage().regions().size() == 1 && !host.storage().regions().get(0).bounds().isBlockBox(),
+                    "A disconnected column journal remains available for release");
                 var main = fixture.submit(() -> serveMain(host, service, player));
                 var guest = fixture.submit(() -> serveGuest(guestVersion, liveLease, starts));
                 await(() -> host.hub.instances().stream().anyMatch(item -> item.id().equals("guest")));
                 var choose = objectOf("target", "guest");
                 reject(host, choose, "fixture cannot open");
                 expectZone(service, 3, "DEGRADED");
-                check(!host.online() && host.frames().config() == null, "failed open released the lease and presentation");
+                check(!host.online() && host.state().current() == null, "failed open released the lease and session state");
                 reject(host, choose, "fixture cannot start");
                 expectZone(service, 5, "DEGRADED");
                 check(!host.online() && !host.nativePeerReady(), "failed post-commit start was rolled back");

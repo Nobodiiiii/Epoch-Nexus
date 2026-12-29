@@ -68,6 +68,8 @@ bool ext_barrier(Stream &stream, Slot &slot, bool ready_fence, bool signal, U64 
     U32 semaphore = ready_fence ? slot.semaphore_ready : slot.semaphore_release;
     stream.ext.value(semaphore, FENCE_VALUE, &value);
     (signal ? stream.ext.signal : stream.ext.wait)(semaphore, 0, nullptr, stream.desc.plane_count, names, layouts);
+    // A notice may wake the peer immediately after this returns.
+    if (signal) stream.gl.flush();
     U32 error = stream.gl.error();
     if (error) stream.stats.last_hresult = static_cast<Hr>(0x80040000 | error);
     return error == 0;

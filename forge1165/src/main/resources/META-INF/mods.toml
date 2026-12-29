@@ -1,0 +1,26 @@
+modLoader="javafml"
+loaderVersion="[36,)"
+license="PolyForm Shield 1.0.0"
+clientSideOnly=true
+
+[[mods]]
+modId="epoch_nexus"
+version="${nexusVersion}"
+displayName="Epoch Nexus"
+displayTest="IGNORE_ALL_VERSION"
+authors="Nobodiiiii"
+description="Play two Minecraft versions in one private single-player Overworld. Requires two local clients on Windows x64. 在同一个单人主世界中游玩两个 Minecraft 版本。需在 Windows x64 上运行两个客户端，且不向局域网开放世界。"
+
+[[dependencies.epoch_nexus]]
+modId="forge"
+mandatory=true
+versionRange="[36.2.42,37)"
+ordering="NONE"
+side="CLIENT"
+
+[[dependencies.epoch_nexus]]
+modId="minecraft"
+mandatory=true
+versionRange="[1.16.5]"
+ordering="NONE"
+side="CLIENT"

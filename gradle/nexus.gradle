@@ -1,19 +1,32 @@
-version = file('../VERSION').getText('UTF-8').trim()
-tasks.named('processResources') {
-    inputs.property 'nexusVersion', project.version
-    filesMatching('META-INF/mods.toml') { expand(nexusVersion: project.version) }
-}
-group = 'com.nobodiiiii'
-base { archivesName = "epoch_nexus-${gameVersion}" }
+apply from: '../gradle/packaging.gradle'
 java.toolchain.languageVersion = JavaLanguageVersion.of(17)
-sourceSets.main.java.srcDirs '../src/shared/java', '../src/modern/java'
-sourceSets.main.resources.srcDir '../src/shared/resources'
+sourceSets.main.resources.srcDirs '../src/shared/resources', '../src/modern/resources'
+apply from: '../gradle/zone-hooks.gradle'
 
+def hooksOutput = layout.buildDirectory.dir('generated/nexusHooks')
+sourceSets.main.java.srcDirs '../src/modern/java', '../src/modern/forge/java', '../src/modern/loader/java'
+
+// Enforce compile-time acyclic layering:
+// protocol -> logicCore (shared) -> logicSession (session) -> renderCore (render) -> graphicsCore (graphics) -> main
 sourceSets {
     protocol { java.setSrcDirs(['../src/protocol/java']) }
+    logicCore { java.setSrcDirs(['../src/shared/java', '../src/jdk17/java']) }
+    logicSession { java.setSrcDirs(['../src/session/java']) }
+    renderCore { java.setSrcDirs(['../src/render/java']) }
+    graphicsCore { java.setSrcDirs(['../src/graphics/java']) }
 }
-sourceSets.main.compileClasspath += sourceSets.protocol.output
-sourceSets.main.runtimeClasspath += sourceSets.protocol.output
+def baseClasspath = sourceSets.main.compileClasspath
+def gsonOnly = files({ baseClasspath.files.findAll { it.name.startsWith('gson-') } })
+def graphicsDeps = files({ baseClasspath.files.findAll { it.name.startsWith('gson-') || it.name.startsWith('lwjgl-') } })
+sourceSets.logicCore.compileClasspath = sourceSets.protocol.output + gsonOnly
+sourceSets.logicSession.compileClasspath = sourceSets.protocol.output + sourceSets.logicCore.output + gsonOnly
+sourceSets.renderCore.compileClasspath = sourceSets.protocol.output + sourceSets.logicCore.output + sourceSets.logicSession.output + gsonOnly
+sourceSets.graphicsCore.compileClasspath = sourceSets.protocol.output + sourceSets.logicCore.output + sourceSets.logicSession.output + sourceSets.renderCore.output + graphicsDeps
+
+def layeredOutputs = sourceSets.protocol.output + sourceSets.logicCore.output + sourceSets.logicSession.output +
+    sourceSets.renderCore.output + sourceSets.graphicsCore.output
+sourceSets.main.compileClasspath += layeredOutputs
+sourceSets.main.runtimeClasspath += layeredOutputs
 tasks.named('compileProtocolJava', JavaCompile).configure {
     classpath = files()
     options.release.set(8)
@@ -24,23 +37,7 @@ if (providers.gradleProperty('nexusRealZoneFixture').isPresent()) {
     tasks.named('jar', Jar).configure { destinationDirectory = layout.buildDirectory.dir('libs/real-zone-test') }
 }
 
-tasks.withType(JavaCompile).configureEach { options.encoding = 'UTF-8' }
-tasks.withType(AbstractArchiveTask).configureEach {
-    preserveFileTimestamps = false
-    reproducibleFileOrder = true
-}
-tasks.named('jar', Jar).configure {
-    from sourceSets.protocol.output
-    from '../LICENSE', '../THIRD_PARTY_NOTICES'
-    from(['../licenses/Apache-2.0.txt', '../licenses/Borderless-MIT.txt']) { into 'META-INF/THIRD-PARTY-LICENSES' }
-    def bridgeDir = providers.gradleProperty('nexusGpuBridgeDir')
-    if (bridgeDir.isPresent()) {
-        def nativePath = 'META-INF/nexus-native/windows-x86_64/'
-        from(file(bridgeDir.get())) {
-            include nativePath + 'nexus_gpu_bridge.dll', nativePath + 'manifest.json'
-        }
-    }
-}
+tasks.named('jar', Jar).configure { from layeredOutputs }
 
 def local = file(providers.gradleProperty('nexusLocalMaven')
     .orElse(providers.environmentVariable('NEXUS_LOCAL_MAVEN')).orElse('../.minecraft/libraries').get())
@@ -62,32 +59,91 @@ if (gameVersion == '1.18.2' && gradle.startParameter.offline && ['api', 'core'].
 }
 sourceSets {
     audit {
-        java.srcDirs 'src/audit/java', '../src/audit/java', '../src/audit/modern/java'
+        java.srcDirs 'src/audit/java', '../src/audit/java', '../src/audit/modern/java', '../src/audit/session/java'
         compileClasspath += sourceSets.main.output + sourceSets.main.compileClasspath
         runtimeClasspath += sourceSets.main.output + sourceSets.main.runtimeClasspath
     }
 }
+tasks.named('compileAuditJava', JavaCompile).configure {
+    source file('../src/test/java/com/nobodiiiii/nexus/bridge/TestFiles.java')
+    source fileTree('../src/audit/terrain/java') { include '**/*.java' }
+}
 def checks = [
-    'ZoneTickGateTest', 'ZoneOpaquePassTest', 'ChestItemsTest', 'ItemIdentityTest',
+    'ZoneTickGateTest', 'ZoneLightCacheTest', 'ZoneOpaquePassTest', 'ChestItemsTest', 'ItemIdentityTest',
     'ItemMetadataTest', 'PotionItemTest', 'NativeProjectileTest', 'UnknownNbtTest', 'BlockBoxProxyBridgeTest', 'BlockBoxCoordinatorTest'
 ]
 checks.each { check ->
     tasks.register(check.uncapitalize(), JavaExec) {
         dependsOn 'auditClasses'
+        enableAssertions = true
         classpath = sourceSets.audit.runtimeClasspath
+        if (check == 'ZoneOpaquePassTest' && project.hasProperty('nexusStress'))
+            systemProperty 'nexus.bench.ownership', 'true'
         mainClass = "${project.group}.nexus.${check}"
         javaLauncher = javaToolchains.launcherFor { languageVersion = JavaLanguageVersion.of(17) }
         workingDir = layout.buildDirectory
         if (check == 'ZoneTickGateTest') {
+            if ('nexusQuick' in gradle.startParameter.taskNames && !('nexusAudit' in gradle.startParameter.taskNames))
+                systemProperty 'nexus.audit.hooksOnly', 'true'
             dependsOn 'createMcpToSrg'
-            args file('src/main/resources/coremods/nexus_zones.js').absolutePath,
+            args hooksOutput.get().file('coremods/nexus_zones.js').asFile.absolutePath,
                  layout.buildDirectory.file('createMcpToSrg/output.tsrg').get().asFile.absolutePath
+            // Optional sample archives are data, never classpath entries.
+            if (project.hasProperty('nexusRendererSamples')) {
+                project.property('nexusRendererSamples').split(java.io.File.pathSeparator).each { path ->
+                    args project.file(path).absolutePath
+                }
+            }
             def forge = gameVersion + '-' + forgeVersion
             def srg = new File(gradle.gradleUserHomeDir,
                 'caches/forge_gradle/minecraft_user_repo/net/minecraftforge/forge/' + forge + '/forge-' + forge + '-srg.jar')
-            if (srg.isFile()) systemProperty 'nexus.audit.handoffSrg', srg.absolutePath
+            doFirst {
+                if (!srg.isFile()) throw new GradleException("Missing native SRG game for hooks: $srg")
+                systemProperty 'nexus.audit.handoffSrg', srg.absolutePath
+            }
         }
         systemProperty 'org.lwjgl.system.SharedLibraryExtractPath', layout.buildDirectory.dir('zone-audit-natives').get().asFile.absolutePath
     }
 }
 tasks.register('nexusAudit') { dependsOn checks.collect { it.uncapitalize() } }
+tasks.register('nexusQuick') { dependsOn 'zoneTickGateTest' }
+
+if (gameVersion == '1.20.1') {
+    // Avoid a second javac of production and keep the headless test free of render classes.
+    def headlessLayers = sourceSets.protocol.output + sourceSets.logicCore.output + sourceSets.logicSession.output + gsonOnly
+    def tests = sourceSets.create('sharedChecks') {
+        java.setSrcDirs(['../src/test/java', '../src/audit/shared/java'])
+        compileClasspath = headlessLayers + sourceSets.renderCore.output
+    }
+    def headless = tasks.register('headlessSessionAudit', JavaExec) {
+        javaLauncher = javaToolchains.launcherFor { languageVersion = JavaLanguageVersion.of(17) }
+        workingDir = projectDir.parentFile
+        enableAssertions = true
+        classpath = tests.output + headlessLayers + files('../src/shared/resources')
+        mainClass = 'com.nobodiiiii.nexus.ZoneSessionStateTest'
+    }
+    def shared = tasks.register('sharedAudit', JavaExec) {
+        dependsOn headless
+        javaLauncher = javaToolchains.launcherFor { languageVersion = JavaLanguageVersion.of(17) }
+        workingDir = projectDir.parentFile
+        enableAssertions = true
+        classpath = tests.output + headlessLayers + sourceSets.renderCore.output + files('../src/shared/resources')
+        mainClass = 'SharedAudit'
+        systemProperty 'file.encoding', 'UTF-8'
+        def stress = project.hasProperty('nexusStress')
+        systemProperty 'nexus.stress', stress
+        systemProperty 'nexus.actor.benchmark', stress
+        doFirst {
+            def entries = tests.java.files.findAll { f ->
+                f.name != 'SharedAudit.java' && f.name != 'ZoneSessionStateTest.java' &&
+                    (stress || !(f.name in ['TerrainPressureTest.java','TerrainConvergenceTest.java'])) &&
+                    f.getText('UTF-8').contains('public static void main(')
+            }.sort { it.name }
+            args entries.collect { f ->
+                String path = f.path.replace('\\', '/')
+                path.substring(path.indexOf('com/nobodiiiii/')).replace('/','.').replaceFirst(/\.java$/, '')
+            }
+        }
+    }
+    tasks.named('nexusAudit') { dependsOn shared }
+}

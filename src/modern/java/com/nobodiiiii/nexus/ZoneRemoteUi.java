@@ -20,7 +20,6 @@ import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen;
 
 import java.util.List;
 import java.util.UUID;
-import java.util.ArrayDeque;
 import java.util.concurrent.ArrayBlockingQueue;
 
 import static org.lwjgl.glfw.GLFW.*;
@@ -29,14 +28,13 @@ import static org.lwjgl.glfw.GLFW.*;
 public final class ZoneRemoteUi {
     private record Notice(LoopbackHub.Lease lease, ZonePlayGate.Screen binding, long geometry, boolean open, long arrival) {}
 
-    private record Input(LoopbackHub.Lease lease, UUID interaction, int menu, long geometry, Event event) {}
-    private static final ArrayBlockingQueue<Input> inbox = new ArrayBlockingQueue<>(128);
+    private static volatile ZoneMenuRelay.Receiver receiver;
     private static final ArrayBlockingQueue<Notice> transitions = new ArrayBlockingQueue<>(32);
-    private static final ZoneScreenWire.Cursor cursor = new ZoneScreenWire.Cursor();
     private static volatile Notice notice;
     private static volatile ZonePlayGate.Screen acknowledgedClose;
     private static Screen screen;
     private static ZonePlayGate.Screen localBinding;
+    private static ZoneCrossInteraction.MenuAdmission localMenu;
     private static Notice processed;
     private static int revision, buttons, modifiers;
     private static long screenGeometry, nextNotice;
@@ -45,6 +43,17 @@ public final class ZoneRemoteUi {
     private static boolean dispatching;
 
     static synchronized void receiveState(LoopbackHub.Lease lease, JsonObject data) {
+        if (data.has("reject")) {
+            var view = receiver;
+            if (view != null) view.receive(lease,data,false);
+            ZoneFramePresenter.wake();
+            return;
+        }
+        try { transition(lease,data); }
+        catch (RuntimeException malformed) { Nexus.bridge().diagnostics.put("zoneUiInputError",malformed.toString()); }
+    }
+
+    private static void transition(LoopbackHub.Lease lease, JsonObject data) {
         long epoch = data.get("epoch").getAsBigDecimal().longValueExact();
         long geometry = data.get("geometry").getAsBigDecimal().longValueExact();
         int next = data.get("revision").getAsBigDecimal().intValueExact();
@@ -62,26 +71,35 @@ public final class ZoneRemoteUi {
                 || next == previous.binding.revision()
                     && (!binding.equals(previous.binding) || geometry != previous.geometry || !previous.open && open))) return;
         var nextNotice = new Notice(lease, binding, geometry, open, System.nanoTime());
-        if ((previous == null || !binding.equals(previous.binding) || open != previous.open) && !transitions.offer(nextNotice))
-            throw new IllegalStateException("Remote screen transition queue is full");
+        // Do not acknowledge or advance the watermark. The owner advertises
+        // its current view until it is closed and the closure acknowledged.
+        if ((previous == null || !binding.equals(previous.binding) || open != previous.open) && !transitions.offer(nextNotice)) {
+            Nexus.bridge().diagnostics.put("zoneUiInputError","远程菜单状态队列已满");
+            return;
+        }
         notice = nextNotice;
         ZoneFramePresenter.wake();
     }
 
     static void receiveInput(LoopbackHub.Lease lease, JsonObject data) {
-        var input = new Input(lease, UUID.fromString(data.get("interaction").getAsString()),
-            data.get("menu").getAsBigDecimal().intValueExact(), data.get("geometry").getAsBigDecimal().longValueExact(),
-            Event.read(data));
-        if (!inbox.offer(input)) throw new IllegalStateException("Remote screen input queue is full");
+        var view = receiver;
+        if (view == null) return;
+        view.receive(lease,data,true);
         ZoneFramePresenter.wake();
     }
 
     static void tick(Minecraft client) {
-        var sync = ZoneLocalSession.frames();
+        var sync = ZoneFramePresenter.worldFrames(client.level != null, ZoneRenderSession.frames());
         var config = sync == null ? null : sync.config();
         var lease = sync == null ? null : sync.connectedLease();
         if (config == null || lease == null) {
-            if (screen != null || frontend != null || notice != null || !inbox.isEmpty()) detach(client);
+            var view = receiver;
+            if (view != null) view.unavailable();
+            // A temporary frame-link gap does not close a native Screen. Keep its
+            // identity and pending close notice while the input link is live.
+            if (sync != null && ZoneLocalSession.handoffAvailable()) return;
+            if (screen != null || frontend != null || notice != null || receiver != null || !transitions.isEmpty())
+                detach();
             return;
         }
         long epoch = config.epoch();
@@ -103,24 +121,38 @@ public final class ZoneRemoteUi {
                 peerState(client, incoming);
             if (frontend != null && System.nanoTime() - incoming.arrival > 850_000_000L) ZoneInputRouter.screenClosing();
         }
-        ZoneCrossInteraction.announceSettlement();
-        advertise(client, config, active);
+        advertise(client, config, active, lease);
         if (!active) {
-            if (!ZoneFramePresenter.currentUiGeometry(config)) return;
-            for (int i = 0; i < 32; i++) {
-                var input = inbox.poll();
-                if (input == null) break;
-                var event = input.event;
-                if (screen != null && client.screen == screen && eligible(client) && input.lease == sync.connectedLease()
-                    && localBinding != null && input.interaction.equals(localBinding.id().interaction())
-                    && input.menu == localBinding.menu() && input.geometry == screenGeometry && screenGeometry == config.uiEpoch()
-                    && cursor.accept(event, epoch, revision)) {
-                    var window = client.getWindow();
-                    dispatch(screen, window.getGuiScaledWidth(), window.getGuiScaledHeight(), event);
-                    Nexus.bridge().diagnostics.put("zoneUiInputSequence", event.sequence());
-                }
+            var view = receiver;
+            if (view == null) return;
+            if (localBinding.id().epoch()!=epoch || screenGeometry != config.uiEpoch()
+                    || !ZoneFramePresenter.currentUiGeometry(config)) {
+                view.unavailable();
+                return;
             }
-        } else if (frontend != null) frontend.flushCursor();
+            for (int i = 0; i < 32; i++) {
+                var connection = client.getConnection();
+                if (receiver != view || client.screen != screen || !eligible(client)
+                        || view.lease != sync.connectedLease() || connection==null) {
+                    view.unavailable();
+                    break;
+                }
+                var event = view.next();
+                if (event == null) break;
+                try {
+                    var window = client.getWindow();
+                    ZoneServerWake.menuInput(connection.getConnection(), localMenu,
+                        () -> dispatch(screen, window.getGuiScaledWidth(), window.getGuiScaledHeight(), event));
+                    Nexus.bridge().diagnostics.put("zoneUiInputSequence", event.sequence());
+                } catch (RuntimeException failed) {
+                    view.reject(failed.toString());
+                    break;
+                } finally { view.dispatched(); }
+            }
+        } else if (frontend != null) {
+            frontend.relay.flushRefusal(sync,config);
+            frontend.flushCursor();
+        }
     }
 
     private static void peerState(Minecraft client, Notice incoming) {
@@ -140,29 +172,23 @@ public final class ZoneRemoteUi {
         } else {
             ZoneInputRouter.screenClosed(binding);
             sendCloseAck(incoming);
-            if (frontend != null && frontend.binding.equals(binding)) {
+            if (frontend != null && (frontend.binding.equals(binding) || frontend.binding.id().equals(binding.id())
+                && frontend.binding.revision() < binding.revision())) {
                 frontend = null;
                 ZoneInputRouter.remoteUi(null);
             }
         }
     }
 
-    private static JsonObject screenState(ZonePlayGate.Screen binding, long geometry, boolean open) {
-        var state = AtomicFiles.objectOf("epoch", binding.id().epoch(), "geometry", geometry, "revision", binding.revision(),
-            "menu", binding.menu(), "open", open);
-        if (binding.id().interaction() != null) state.addProperty("interaction", binding.id().interaction().toString());
-        return state;
-    }
-
     private static void sendCloseAck(Notice incoming) {
-        var reply = screenState(incoming.binding, incoming.geometry, false);
+        var reply = ZoneScreenWire.state(incoming.binding, incoming.geometry, false);
         reply.addProperty("ack", true);
         send(ZoneHandoffControl.Type.UI_STATE, reply);
     }
 
-    private static void advertise(Minecraft client, ZoneFrameSync.Config config, boolean active) {
-        var proxy = ZoneCrossInteraction.proxyUi();
+    private static void advertise(Minecraft client, ZoneFrameSync.Config config, boolean active, LoopbackHub.Lease lease) {
         var candidate = eligible(client) ? client.screen : null;
+        var proxy = ZoneCrossInteraction.proxyUi(candidate!=null && !(candidate instanceof AbstractContainerScreen<?>));
         int menu = candidate instanceof AbstractContainerScreen<?> container ? container.getMenu().containerId : 0;
         boolean proxyView = !active && proxy != null && proxy.id() != null && proxy.id().epoch() == config.epoch()
             && proxy.menu() == menu && WorldAccess.zoneObserver();
@@ -172,56 +198,74 @@ public final class ZoneRemoteUi {
             current = null;
         }
         if (current != null && !ZoneFramePresenter.currentUiGeometry(config)) return;
-        if (current != screen || current != null && screenGeometry != config.uiEpoch()) {
-            if (current != screen) ZoneInputRouter.localScreenTransition(client);
-            screen = current;
+        if (current != screen || current != null && (screenGeometry != config.uiEpoch() || localBinding == null
+            || localBinding.menu() != menu || !localBinding.id().equals(proxy.id()) || localMenu != proxy.admission()
+            || receiver == null || receiver.lease != lease)) {
+            ZoneMenuRelay.Receiver next = null;
             if (current != null) {
-                localBinding = new ZonePlayGate.Screen(proxy.id(), menu, Math.incrementExact(revision));
-                revision = localBinding.revision();
+                var binding = new ZonePlayGate.Screen(proxy.id(), menu, Math.incrementExact(revision));
+                next = new ZoneMenuRelay.Receiver(lease,binding,config.uiEpoch(),proxy.presentation(),128);
+                if (!proxy.presentation().present(menu,proxy.admission(),next)) return;
+                localBinding = binding;
+                revision = binding.revision();
                 screenGeometry = config.uiEpoch();
             }
+            if (current != screen) ZoneInputRouter.localScreenTransition(client);
+            screen = current;
+            localMenu = current == null ? null : proxy.admission();
+            if (receiver != null) receiver.unavailable();
+            receiver = next;
             nextNotice = 0;
             pointerX = pointerY = .5;
             buttons = modifiers = 0;
-            cursor.reset();
         }
         if (localBinding != null && localBinding.id().epoch() == config.epoch() && System.nanoTime() >= nextNotice
             && (screen != null || !localBinding.equals(acknowledgedClose))) {
-            if (send(ZoneHandoffControl.Type.UI_STATE, screenState(localBinding, screenGeometry, screen != null)))
+            if (send(ZoneHandoffControl.Type.UI_STATE, ZoneScreenWire.state(localBinding, screenGeometry, screen != null)))
                 nextNotice = System.nanoTime() + 200_000_000L;
         }
     }
 
-    private static boolean eligible(Minecraft client) {
+    static boolean eligible(Minecraft client) {
         var current = client.screen;
         return client.player != null && client.level != null && client.getOverlay() == null && !ZoneNativeInput.pending()
             && current != null && !(current instanceof TitleScreen || current instanceof PauseScreen || current instanceof NexusScreen
-                || current instanceof ZoneTunerScreen || current instanceof Nexus.FreezeScreen || current instanceof net.minecraft.client.gui.screens.DeathScreen
+                || current instanceof ZoneTunerScreen || current instanceof ForgeBindings.FreezeScreen || current instanceof net.minecraft.client.gui.screens.DeathScreen
                 || current instanceof net.minecraft.client.gui.screens.ReceivingLevelScreen);
     }
 
     static int writing() { return !ZoneLocalSession.ownsAuthority() && screen != null && Minecraft.getInstance().screen == screen ? revision : 0; }
     static int reading() { return frontend == null ? 0 : frontend.revision; }
 
+    static void painted(ZoneFrameSync.Config config, int revision, boolean success) {
+        var current = frontend;
+        if (current == null) return;
+        var client = current.client;
+        boolean visible = client.isWindowActive() && client.screen == null && client.getOverlay() == null;
+        current.relay.painted(config,revision,visible,success);
+    }
+
     static boolean matchesGeometry(ZoneFrameSync.Config config) {
         long geometry = ZoneLocalSession.ownsAuthority() ? frontend == null ? 0 : frontend.geometry : screenGeometry;
         return geometry == config.uiEpoch() && ZoneFramePresenter.currentUiGeometry(config);
     }
 
-    static void detach(Minecraft client) {
+    // Gameplay is detached separately by the session or when Minecraft unloads the level.
+    static void detach() {
         notice = null;
-        inbox.clear();
+        receiver = null;
         transitions.clear();
         screen = null;
         localBinding = null;
+        localMenu = null;
         acknowledgedClose = null;
         processed = null;
         buttons = modifiers = 0;
-        cursor.reset();
         screenGeometry = 0;
         nextNotice = 0;
+        var previous = frontend;
         frontend = null;
-        ZoneInputRouter.disconnect();
+        if (previous != null) ZoneInputRouter.screenLost(previous.binding);
     }
 
     public static double pointer(double nativeValue, int axis) {
@@ -231,8 +275,9 @@ public final class ZoneRemoteUi {
             : ZoneInteractionRules.scale(pointerY, window.getScreenHeight());
     }
 
-    public static int keyState(long window, int key) {
-        if (dispatching || writing() != 0) {
+    private static int modifierState(int key) {
+        int held=dispatching || writing()!=0 ? modifiers : ZoneHeldUse.modifiers();
+        if (held>=0) {
             int mask = switch (key) {
                 case GLFW_KEY_LEFT_SHIFT, GLFW_KEY_RIGHT_SHIFT -> GLFW_MOD_SHIFT;
                 case GLFW_KEY_LEFT_CONTROL, GLFW_KEY_RIGHT_CONTROL -> GLFW_MOD_CONTROL;
@@ -240,9 +285,38 @@ public final class ZoneRemoteUi {
                 case GLFW_KEY_LEFT_SUPER, GLFW_KEY_RIGHT_SUPER -> GLFW_MOD_SUPER;
                 default -> 0;
             };
-            if (mask != 0) return (modifiers & mask) == 0 ? GLFW_RELEASE : GLFW_PRESS;
+            if (mask != 0) return (held & mask) == 0 ? GLFW_RELEASE : GLFW_PRESS;
         }
-        return glfwGetKey(window, key);
+        return -1;
+    }
+
+    public static int keyState(int nativeState, long window, int key) {
+        int override = modifierState(key);
+        if (override >= 0) return override;
+        return ZoneFramePresenter.blocksInput() ? GLFW_RELEASE : nativeState;
+    }
+
+    public static int keyState(long window, int key) {
+        int override = modifierState(key);
+        if (override >= 0) return override;
+        return ZoneFramePresenter.blocksInput() ? GLFW_RELEASE : glfwGetKey(window, key);
+    }
+
+    static void discardUseScreen(Minecraft client,UUID id) {
+        if (screen!=null && screen==client.screen && !(screen instanceof AbstractContainerScreen<?>)
+                && localBinding!=null && id.equals(localBinding.id().interaction())) client.setScreen(null);
+    }
+
+    static void releaseUse(Minecraft client,InputConstants.Key key) {
+        var window=client.getWindow();
+        if (key.getType()==InputConstants.Type.MOUSE) {
+            client.screen.mouseReleased(ZoneInteractionRules.scale(pointerX,window.getGuiScaledWidth()),
+                ZoneInteractionRules.scale(pointerY,window.getGuiScaledHeight()),key.getValue());
+        } else {
+            boolean scan=key.getType()==InputConstants.Type.SCANCODE;
+            client.screen.keyReleased(scan ? GLFW_KEY_UNKNOWN : key.getValue(),
+                scan ? key.getValue() : glfwGetKeyScancode(key.getValue()),modifiers);
+        }
     }
 
     static void dispatch(Screen current, int width, int height, Event event) {
@@ -256,6 +330,7 @@ public final class ZoneRemoteUi {
         dispatching = true;
         try {
             switch (event.kind()) {
+                case USE_RELEASE -> ZoneHeldUse.releaseScreen();
                 case MOVE -> {
                     current.mouseMoved(x, y);
                     for (int button = 0; button <= GLFW_MOUSE_BUTTON_LAST; button++)
@@ -270,22 +345,27 @@ public final class ZoneRemoteUi {
                     } else if (event.action() == GLFW_RELEASE && (buttons & (1 << button)) != 0) {
                         // A press used to enter the UI belongs to gameplay, not to this Screen.
                         buttons &= ~(1 << button);
-                        current.mouseReleased(x, y, button);
+                        if (!InventoryTabButton.release(current, button)) current.mouseReleased(x, y, button);
                     }
                 }
-                case SCROLL -> current.mouseScrolled(x, y, event.scroll());
+                case SCROLL -> ModernPlatform.scroll(current, x, y, event.scroll());
                 case KEY -> {
                     if (event.action() == GLFW_RELEASE) current.keyReleased(event.code(), event.scan(), modifiers);
                     else current.keyPressed(event.code(), event.scan(), modifiers);
                 }
-                case CLOSE -> current.onClose();
+                case CLOSE -> {
+                    // Native inventory and Creative search fields must get the key before a remapped close.
+                    if (!ZoneCrossInteraction.inventoryProxy() || !current.keyPressed(event.code(), event.scan(), modifiers))
+                        current.onClose();
+                }
                 case CHARACTER -> {
                     if (Character.isValidCodePoint(event.code()) && !Character.isISOControl(event.code()))
                         for (char c : Character.toChars(event.code())) current.charTyped(c, modifiers);
                 }
                 case BLUR -> {
                     for (int button = 0; button <= GLFW_MOUSE_BUTTON_LAST; button++)
-                        if ((buttons & (1 << button)) != 0) current.mouseReleased(x, y, button);
+                        if ((buttons & (1 << button)) != 0 && !InventoryTabButton.release(current, button))
+                            current.mouseReleased(x, y, button);
                     buttons = modifiers = 0;
                 }
             }
@@ -304,13 +384,13 @@ public final class ZoneRemoteUi {
         final int revision;
         final ZonePlayGate.Screen binding;
         final LoopbackHub.Lease lease;
-        private long sequence;
+        final ZoneMenuRelay relay;
         private double x = .5, y = .5;
         private boolean moved;
         private int modifiers;
-        private final ArrayDeque<Event> pending = new ArrayDeque<>();
 
         WindowInput(Minecraft client, ZonePlayGate.Screen binding, long geometry, LoopbackHub.Lease lease) {
+            relay = new ZoneMenuRelay(binding,geometry,lease);
             this.lease = lease;
             this.client = client;
             this.binding = binding;
@@ -320,45 +400,32 @@ public final class ZoneRemoteUi {
         }
 
         private boolean currentGeometry() {
-            var sync = ZoneLocalSession.frames();
+            var sync = ZoneRenderSession.frames();
             var config = sync == null ? null : sync.config();
             return frontend == this && config != null && sync.connectedLease() == lease && sync.ownsAuthority(config)
                 && config.epoch() == epoch && config.uiEpoch() == geometry && ZoneFramePresenter.currentUiGeometry(config);
         }
 
-        private void flushEvents() {
-            while (!pending.isEmpty()) {
-                var data = pending.peek().json();
-                data.addProperty("interaction", binding.id().interaction().toString());
-                data.addProperty("menu", binding.menu());
-                data.addProperty("geometry", geometry);
-                if (!send(ZoneHandoffControl.Type.UI_INPUT, data)) return;
-                pending.remove();
-            }
-        }
-
         private void event(Kind kind, int code, int scan, int action, double amount) {
             if (!currentGeometry() || kind != Kind.BLUR && (!client.isWindowActive() || client.screen != null || client.getOverlay() != null)) {
-                pending.clear();
+                relay.clear();
                 return;
             }
-            if (kind == Kind.MOVE && !pending.isEmpty() && pending.peekLast().kind() == Kind.MOVE) pending.removeLast();
-            if (pending.size() >= 64 && !pending.removeIf(event -> event.kind() == Kind.MOVE)) {
-                pending.clear();
-                pending.add(new Event(epoch, revision, ++sequence, Kind.BLUR, x, y, 0, 0, 0, 0, 0));
-                Nexus.bridge().diagnostics.put("zoneUiInputError", "输入积压，已清理远端按住状态");
-            }
-            pending.add(new Event(epoch, revision, ++sequence, kind, x, y, amount, code, scan, action, modifiers));
-            flushEvents();
+            relay.event(kind,x,y,amount,code,scan,action,modifiers);
         }
 
         @Override public boolean key(int key, int scan, int action, int modifiers) {
             this.modifiers = modifiers;
             flushCursor();
+            if (action==GLFW_RELEASE && client.options.keyUse.matches(key,scan)
+                    && ZoneHeldUse.screenRelease(binding.id().interaction(),binding.menu())) {
+                event(Kind.USE_RELEASE,0,0,action,0);
+                return true;
+            }
             boolean inventory = ZoneInputRouter.bindings(List.of(client.options.keyInventory), InputConstants.getKey(key, scan), scan, modifiers) != 0;
             if (action == GLFW_REPEAT && (key == GLFW_KEY_ESCAPE || inventory)) return true;
             if (action == GLFW_PRESS && (key == GLFW_KEY_ESCAPE || inventory)) {
-                ZoneInputRouter.screenClosing();
+                if (binding.menu() != 0) ZoneInputRouter.screenClosing();
                 event(inventory ? Kind.CLOSE : Kind.KEY, key, scan, action, 0);
             } else event(Kind.KEY, key, scan, action, 0);
             return true;
@@ -374,7 +441,10 @@ public final class ZoneRemoteUi {
         @Override public boolean button(int button, int action, int modifiers) {
             this.modifiers = modifiers;
             flushCursor();
-            event(Kind.BUTTON, button, 0, action, 0);
+            if (action==GLFW_RELEASE && client.options.keyUse.matchesMouse(button)
+                    && ZoneHeldUse.screenRelease(binding.id().interaction(),binding.menu()))
+                event(Kind.USE_RELEASE,0,0,action,0);
+            else event(Kind.BUTTON, button, 0, action, 0);
             return true;
         }
 
@@ -393,7 +463,7 @@ public final class ZoneRemoteUi {
         }
 
         @Override public void blur() {
-            pending.clear();
+            relay.clear();
             moved = false;
             modifiers = 0;
             event(Kind.BLUR, 0, 0, 0, 0);
@@ -401,14 +471,14 @@ public final class ZoneRemoteUi {
 
         void flushCursor() {
             if (!currentGeometry()) {
-                pending.clear();
+                relay.clear();
                 moved = false;
                 return;
             }
             if (moved) {
                 moved = false;
                 event(Kind.MOVE, 0, 0, 0, 0);
-            } else if (client.isWindowActive() && client.screen == null && client.getOverlay() == null) flushEvents();
+            } else if (client.isWindowActive() && client.screen == null && client.getOverlay() == null) relay.flush();
         }
     }
 

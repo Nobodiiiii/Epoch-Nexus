@@ -44,15 +44,17 @@ public final class ZonePreparedHandoffTest {
 
     private static void normal(Fixture f) throws Exception {
         var ticket = f.ticket(true, 1);
-        long before = f.db.database.appendForces;
+        long before = f.db.database.commits;
+        long bytes = Files.size(f.root.resolve(WorldStore.DATABASE));
         var seal = f.seal(ticket, 10);
         var wrong = new ZonePreparedHandoff.TargetPrepared(ticket, 11, seal.snapshotHash(), 1);
         try { f.commit(seal, wrong); throw new AssertionError("mismatched cutoff committed"); }
         catch (WorldStore.Conflict expected) {}
-        check(f.db.database.appendForces == before && f.main.writable() && !f.special.writable(), "rejected proof cannot change authority");
+        check(f.db.database.commits == before && f.main.writable() && !f.special.writable(), "rejected proof cannot change authority");
         var grant = f.cross(ticket, 10);
-        check(f.db.database.appendForces - before == 1, "ordinary prepared CAS must issue exactly one force");
-        System.out.printf("PREPARED_CAS normal-commit forceCalls=%d%n", f.db.database.appendForces - before);
+        check(f.db.database.commits - before == 1 && Files.size(f.root.resolve(WorldStore.DATABASE)) == bytes,
+            "ordinary prepared CAS must commit exactly once in memory without a write");
+        System.out.printf("PREPARED_CAS normal-commit memoryCommits=%d%n", f.db.database.commits - before);
         check(grant.authority().playerEpoch == 2 && f.scope.equals(grant.authority().scope)
             && !f.main.writable() && f.special.writable() && f.main.normalFences == 0 && f.special.promotions == 1
             && ZonePreparedHandoff.hash(f.special.state).equals(seal.snapshotHash()), "promote the exact prepared snapshot once");
@@ -127,8 +129,8 @@ public final class ZonePreparedHandoffTest {
 
     private static void benchmark(Fixture f) throws Exception {
         int warmup = 24, samples = 240;
-        long[] elapsed = new long[samples], queue = new long[samples], encode = new long[samples];
-        long[] append = new long[samples], force = new long[samples];
+        long[] elapsed = new long[samples], queue = new long[samples];
+        long[] validate = new long[samples], commit = new long[samples];
         var running = new AtomicBoolean(true);
         var started = new CountDownLatch(1);
         var transactions = new AtomicInteger();
@@ -154,15 +156,14 @@ public final class ZonePreparedHandoffTest {
                 var prepared = new ZonePreparedHandoff.TargetPrepared(ticket, sealed.finalInputSeq(), sealed.snapshotHash(), i + 1);
                 long bothReady = System.nanoTime();
                 var receipt = f.commit(sealed, prepared);
-                var stats = f.db.appendTiming();
-                check(stats != null && stats.durableAt() >= bothReady && receipt.matches(prepared), "real durable journal phase timings");
+                var stats = f.db.commitTiming();
+                check(stats != null && stats.committedAt() >= bothReady && receipt.matches(prepared), "real in-memory commit phase timings");
                 if (i >= warmup) {
                     int index = i - warmup;
-                    elapsed[index] = stats.durableAt() - bothReady;
+                    elapsed[index] = stats.committedAt() - bothReady;
                     queue[index] = stats.acquiredAt() - stats.queuedAt();
-                    encode[index] = stats.appendAt() - stats.encodeAt();
-                    append[index] = stats.forceAt() - stats.appendAt();
-                    force[index] = stats.durableAt() - stats.forceAt();
+                    validate[index] = stats.validatedAt() - stats.acquiredAt();
+                    commit[index] = stats.committedAt() - stats.validatedAt();
                 }
                 f.call("zonePlayerStep", f.host("playerUuid", f.player.toString(), "step", "resume", "crossingId",
                     ticket.crossing().toString(), "playerEpoch", receipt.newEpoch(), "targetScopeEpoch", ticket.target().scopeEpoch(),
@@ -173,13 +174,12 @@ public final class ZonePreparedHandoffTest {
             background.shutdown();
             load.get(5, TimeUnit.SECONDS);
         }
-        System.out.printf(Locale.ROOT, "PREPARED_CAS samples=%d warmup=%d bulk=%d snapshotBytes=%d profile=DURABLE%n",
+        System.out.printf(Locale.ROOT, "PREPARED_CAS samples=%d warmup=%d bulk=%d snapshotBytes=%d profile=IN_MEMORY%n",
             samples, warmup, transactions.get(), WorldJson.encode(f.state).length);
-        distribution("both-ready-to-durable", elapsed);
+        distribution("both-ready-to-commit", elapsed);
         distribution("queue", queue);
-        distribution("encode", encode);
-        distribution("append", append);
-        distribution("force", force);
+        distribution("validation", validate);
+        distribution("commit", commit);
     }
 
     private static void distribution(String stage, long[] nanos) {
@@ -314,6 +314,7 @@ public final class ZonePreparedHandoffTest {
             service = WorldService.open(root, world.toString());
             handoff = new ZonePlayerHandoff(service, player, "A", 1);
             handoff.start(endpoint(a), state, safe);
+            db.checkpoint(); // The last completed native save before a crossing.
         }
 
         com.google.gson.JsonElement call(String op, JsonObject args) {
@@ -334,7 +335,7 @@ public final class ZonePreparedHandoffTest {
         }
 
         ZonePreparedHandoff.SourceSealed seal(ZonePreparedHandoff.Ticket ticket, long cut) {
-            // The sealed state differs from the prior durable state so restart verification checks actual recovery data.
+            // The sealed state differs from the last saved state so restart verification checks actual recovery data.
             var finalState = state.deepCopy();
             finalState.addProperty("finalMarker", cut);
             return new ZonePreparedHandoff.SourceSealed(ticket, cut, ZonePreparedHandoff.hash(finalState), finalState);
@@ -388,7 +389,7 @@ public final class ZonePreparedHandoffTest {
             }
 
             @Override public CompletableFuture<Void> demotePrepared(ZonePreparedHandoff.Ticket ticket, ZonePreparedHandoff.Receipt receipt) {
-                check(held && receipt.matches(ticket), "only a durable receipt demotes the sealed source");
+                check(held && receipt.matches(ticket), "only a committed receipt demotes the sealed source");
                 active = false;
                 return CompletableFuture.completedFuture(null);
             }

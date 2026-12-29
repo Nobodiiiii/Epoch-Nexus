@@ -5,9 +5,9 @@ import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
 
-/** An accepted player trajectory or the first physically sourced input under a new grant. */
+/** A native crossing, an explicit in-place handoff, or first input under a new grant. */
 public final class ZoneMotionSignal {
-    public enum Kind { CROSS, INPUT_ACK }
+    public enum Kind { CROSS, INPUT_ACK, MANUAL }
 
     public static final class Point {
         public final double x, y, z;
@@ -39,14 +39,15 @@ public final class ZoneMotionSignal {
     public final String scope;
     public final long epoch, input, qpc;
     public final Point from, through, landing, remainder;
+    public final boolean openInventory;
 
     private ZoneMotionSignal(Kind kind, UUID crossing, UUID player, String scope, long epoch, long input,
                              Point from, Point through, Point landing, Point remainder) {
-        this(kind, crossing, player, scope, epoch, input, from, through, landing, remainder, -1);
+        this(kind, crossing, player, scope, epoch, input, from, through, landing, remainder, -1, false);
     }
 
     private ZoneMotionSignal(Kind kind, UUID crossing, UUID player, String scope, long epoch, long input,
-                             Point from, Point through, Point landing, Point remainder, long qpc) {
+                             Point from, Point through, Point landing, Point remainder, long qpc, boolean openInventory) {
         if (epoch < 1 || input < 0 || qpc < -1) throw new IllegalArgumentException("Invalid native motion sequence");
         this.kind = Objects.requireNonNull(kind);
         this.crossing = Objects.requireNonNull(crossing);
@@ -59,6 +60,7 @@ public final class ZoneMotionSignal {
         this.through = through;
         this.landing = landing;
         this.remainder = remainder;
+        this.openInventory = kind == Kind.MANUAL && openInventory;
     }
 
     public static ZoneMotionSignal sweep(UUID crossing, UUID player, String scope, long epoch, long input,
@@ -106,10 +108,11 @@ public final class ZoneMotionSignal {
         Point landing;
         if (first.entering) {
             var part = first.part;
-            landing = new Point(part.interiorX(first.x), Math.max(part.minY, Math.min(first.y, Math.nextDown((double) part.maxY))),
-                part.interiorZ(first.z));
+            double y = part.isChunkPart() ? first.y : Math.max(part.minY, Math.min(first.y, Math.nextDown((double) part.maxY)));
+            landing = new Point(part.interiorX(first.x), y, part.interiorZ(first.z));
         } else {
-            landing = new Point(after(first.x, through.x - from.x), after(first.y, through.y - from.y), after(first.z, through.z - from.z));
+            double y = first.part.isChunkPart() ? first.y : after(first.y, through.y - from.y);
+            landing = new Point(after(first.x, through.x - from.x), y, after(first.z, through.z - from.z));
         }
         return new ZoneMotionSignal(Kind.CROSS, crossing, player, scope, epoch, input, from, through, landing, through);
     }
@@ -123,6 +126,14 @@ public final class ZoneMotionSignal {
             Math.copySign(Double.POSITIVE_INFINITY, direction)) * 16;
     }
 
+    public boolean inPlace() { return kind == Kind.MANUAL; }
+
+    public static ZoneMotionSignal manual(UUID crossing, UUID player, String scope, long epoch, long input, Point foot,
+                                          boolean openInventory) {
+        return new ZoneMotionSignal(Kind.MANUAL, crossing, player, scope, epoch, input,
+            Objects.requireNonNull(foot), null, foot, null, -1, openInventory);
+    }
+
     public static ZoneMotionSignal acknowledge(UUID crossing, UUID player, String scope, long epoch, long input) {
         return new ZoneMotionSignal(Kind.INPUT_ACK, crossing, player, scope, epoch, input, null, null, null, null);
     }
@@ -132,7 +143,7 @@ public final class ZoneMotionSignal {
     }
 
     public ZoneMotionSignal atQpc(long qpc) {
-        return new ZoneMotionSignal(kind, crossing, player, scope, epoch, input, from, through, landing, remainder, qpc);
+        return new ZoneMotionSignal(kind, crossing, player, scope, epoch, input, from, through, landing, remainder, qpc, openInventory);
     }
 
     public static boolean relayed(String op) { return "zonePostMotion".equals(op) || "zoneMotionAfter".equals(op); }
@@ -146,6 +157,10 @@ public final class ZoneMotionSignal {
         out.addProperty("epoch", epoch);
         out.addProperty("input", input);
         if (qpc >= 0) out.addProperty("qpc", qpc);
+        if (inPlace()) {
+            out.add("foot", from.json());
+            if (openInventory) out.addProperty("openInventory", true);
+        }
         if (kind == Kind.CROSS) {
             out.add("from", from.json());
             out.add("through", through.json());
@@ -163,8 +178,10 @@ public final class ZoneMotionSignal {
         long epoch = data.get("epoch").getAsLong(), input = data.get("input").getAsLong();
         long qpc = data.has("qpc") ? data.get("qpc").getAsLong() : -1;
         if (kind == Kind.INPUT_ACK) return acknowledge(id, player, scope, epoch, input).atQpc(qpc);
+        if (kind == Kind.MANUAL) return manual(id, player, scope, epoch, input, Point.read(data.getAsJsonObject("foot")),
+            data.has("openInventory") && data.get("openInventory").getAsBoolean()).atQpc(qpc);
         return new ZoneMotionSignal(kind, id, player, scope, epoch, input,
             Point.read(data.getAsJsonObject("from")), Point.read(data.getAsJsonObject("through")),
-            Point.read(data.getAsJsonObject("landing")), data.has("remainder") ? Point.read(data.getAsJsonObject("remainder")) : null, qpc);
+            Point.read(data.getAsJsonObject("landing")), data.has("remainder") ? Point.read(data.getAsJsonObject("remainder")) : null, qpc, false);
     }
 }

@@ -12,7 +12,7 @@ public final class DragonFireballState {
     public static final String CLOUD_ORIGIN = "NexusDragonFireballOrigin";
     public static final String CLOUD_IDENTITY = "NexusDragonFireballCloud";
     private static final String UNOWNED_LEFT = "@fireball_unowned_left";
-    private static final List<String> VERSIONS = Arrays.asList("1.7.10", "1.12.2", "1.16.5", "1.18.2", "1.20.1");
+    private static final List<String> VERSIONS = GameVersion.CODECS;
     private static final List<String> FLIGHT_FIELDS = Arrays.asList(
             "direction", "life", "power", "Motion", "Owner", "LeftOwner", "HasBeenShot",
             "inGround", "xTile", "yTile", "zTile", "inTile", "Dangerous");
@@ -123,7 +123,7 @@ public final class DragonFireballState {
 
     private static boolean legacy(String version) { return "1.12.2".equals(version) || LegacyFireballFlight.oldest(version); }
 
-    private static boolean shotField(String version) { return "1.18.2".equals(version) || "1.20.1".equals(version); }
+    private static boolean shotField(String version) { return GameVersion.supports(version, GameVersion.Feature.PROJECTILE_SHOT); }
 
     static Boolean flag(SnbtFields tag, String key) throws IOException {
         if (!tag.has(key)) return null;

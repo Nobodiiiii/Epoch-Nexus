@@ -37,7 +37,7 @@ final class NativeBookshelves {
             boolean occupied = shelf.getBlockState().getValue(ChiseledBookShelfBlock.SLOT_OCCUPIED_PROPERTIES.get(slot));
             if (occupied == item.isEmpty()) throw new IOException("Bookshelf state disagrees with slot " + slot);
             if (occupied && (item.getCount() != shelf.getMaxStackSize() || item.getItem() == Nexus.UNAVAILABLE_ITEM.get()
-                    || !item.is(ItemTags.BOOKSHELF_BOOKS) || !NativeStates.itemEnabled(item, level)))
+                    || !item.is(ItemTags.BOOKSHELF_BOOKS) || !ForgeWorldAdapter.itemEnabled(item, level)))
                 throw new IOException("Target bookshelf cannot use slot " + slot);
         }
 

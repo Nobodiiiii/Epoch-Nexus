@@ -1,5 +1,6 @@
 package com.nobodiiiii.nexus.zone;
 
+import com.nobodiiiii.nexus.Features;
 import com.nobodiiiii.nexus.protocol.TransportHello.Backend;
 
 import java.util.ArrayDeque;
@@ -10,8 +11,9 @@ import java.util.UUID;
 public final class ZoneTelemetry {
     public enum Event {
         INTENT, FENCED, PREPARED, COMMITTED, INPUT_ACK, FRAME_SUBMITTED, PRESENT_RETURNED, PRESENTED, DROPPED_FRAME, RECOVERED,
-        INPUT_CAPTURED, CROSS_DETECTED, SOURCE_SEALED, TARGET_PREPARED, JOURNAL_BEGIN, COMMITTED_DURABLE, TARGET_APPLIED,
-        INPUT_APPLIED, CAMERA_PUBLISHED, CAMERA_RECEIVED, FRAME_GPU_READY, FRAME_PUBLISHED, DISPLAYED
+        INPUT_CAPTURED, CROSS_DETECTED, SOURCE_SEALED, TARGET_PREPARED, COMMIT_BEGIN, TARGET_APPLIED,
+        INPUT_APPLIED, CAMERA_PUBLISHED, CAMERA_RECEIVED, FRAME_GPU_READY, FRAME_PUBLISHED, DISPLAYED,
+        INTERACTION_QUEUED, INTERACTION_STARTED, CELL_RESERVED, INTERACTION_APPLIED, INVENTORY_RETURNED
     }
 
     public enum ClockKind { JVM_NANO_TIME, COORDINATOR_RECEIPT, WINDOWS_QPC }
@@ -53,6 +55,10 @@ public final class ZoneTelemetry {
         public long qpcFrequency() { return clock.qpcFrequency; }
     }
 
+    public static Timeline timeline(String session, String instance) {
+        return Features.DETAILS && instance != null ? new Timeline(session, instance) : null;
+    }
+
     /** Bounded history for one instance in one session, in recording order. */
     public static final class Timeline {
         private static final int CAPACITY = 256;
@@ -77,7 +83,28 @@ public final class ZoneTelemetry {
                 frameSeq, lane, backend, event, clock, null, failureCode));
         }
 
+        public void interaction(Event event, UUID id, long epoch, String lane) {
+            record(new Sample(sessionId, id, instanceId, null, null, epoch, -1, -1, -1, -1,
+                lane, null, event, Clock.local(), null, null));
+        }
+
         public synchronized List<Sample> snapshot() { return List.copyOf(samples); }
+    }
+
+    /** A small, session-local window. No inventory or player content goes to diagnostics. */
+    public static final class Durations {
+        private final long[] times = new long[128];
+        private int used, cursor;
+
+        public synchronized String add(long nanos) {
+            times[cursor] = Math.max(0,nanos) / 1000;
+            cursor = (cursor + 1) % times.length;
+            if (used < times.length) used++;
+            long[] recent = java.util.Arrays.copyOf(times, used);
+            java.util.Arrays.sort(recent);
+            return "us n=" + used + " p50=" + recent[(used-1)/2] + " p95=" + recent[(used*95-1)/100]
+                + " p99=" + recent[(used*99-1)/100];
+        }
     }
 
     public static double elapsedMillis(Sample first, Sample last) {

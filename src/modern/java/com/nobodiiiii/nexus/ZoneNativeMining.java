@@ -4,7 +4,6 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.level.ServerPlayerGameMode;
-import net.minecraftforge.fml.util.ObfuscationReflectionHelper;
 
 import java.lang.reflect.Field;
 
@@ -17,6 +16,14 @@ final class ZoneNativeMining {
         static final Field DELAYED = field(OWNER, "hasDelayedDestroy", "f_9253_");
         static final Field DELAYED_POS = field(OWNER, "delayedDestroyPos", "f_9254_");
         static final Field STAGE = field(OWNER, "lastSentState", "f_9256_");
+    }
+
+    // The server mode computes its own crack stage on every native tick.
+    // A cancelled or externally replaced target has no live cursor.
+    static int stage(ServerPlayer player, BlockPos position) {
+        var mode = player.gameMode;
+        return flag(Fields.ACTIVE, mode) && position.equals(read(Fields.ACTIVE_POS, mode))
+            ? (int)read(Fields.STAGE, mode) : -1;
     }
 
     static void clear(ServerLevel level, ServerPlayer player) {
@@ -38,7 +45,7 @@ final class ZoneNativeMining {
             field.setAccessible(true);
             return field;
         } catch (NoSuchFieldException production) {
-            return ObfuscationReflectionHelper.findField(owner, srg);
+            return ModernPlatform.mappedField(owner, srg);
         }
     }
 

@@ -9,26 +9,15 @@ import net.minecraft.core.Holder;
 import net.minecraft.nbt.*;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.level.ServerLevel;
-import net.minecraft.world.item.crafting.AbstractCookingRecipe;
 import net.minecraft.world.item.crafting.RecipeManager;
-import net.minecraft.world.item.crafting.RecipeType;
-import net.minecraft.world.level.Level;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.block.EntityBlock;
 import net.minecraft.world.level.block.entity.BlockEntity;
-import net.minecraft.world.level.block.entity.BeaconBlockEntity;
-import net.minecraft.world.level.block.entity.CampfireBlockEntity;
-import net.minecraft.world.level.block.entity.ConduitBlockEntity;
-import net.minecraft.world.level.block.entity.LecternBlockEntity;
-import net.minecraft.world.level.block.entity.JukeboxBlockEntity;
-import net.minecraft.world.level.block.entity.ShulkerBoxBlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.*;
-import net.minecraft.world.level.levelgen.Heightmap;
-import net.minecraft.world.level.storage.loot.BuiltInLootTables;
 
 /** Terrain-only adapter. Never teleports a player or changes weather, clocks or inventory. */
-final class TerrainTransfer {
+final class TerrainTransfer extends NativePayloads {
     private static final Map<BlockState,String> STATE_NAMES = new IdentityHashMap<>();
     static synchronized String stateName(BlockState state) {
         String name = STATE_NAMES.get(state);
@@ -76,9 +65,9 @@ final class TerrainTransfer {
     }
 
     static ChunkSnapshot capture(ServerLevel level, LevelChunk chunk, WorldExtras.BiomeResidual residual, int y0, int height) throws Exception {
-        long started=System.nanoTime();
+        long started=TerrainMetrics.start();
         try { return captureMeasured(level, chunk, residual, y0, height); }
-        finally { TerrainMetrics.record("capture",System.nanoTime()-started); }
+        finally { TerrainMetrics.finish("capture",started); }
     }
 
     private static ChunkSnapshot captureMeasured(ServerLevel level, LevelChunk chunk, WorldExtras.BiomeResidual residual, int y0, int height) throws Exception {
@@ -136,9 +125,9 @@ final class TerrainTransfer {
     }
 
     static Prepared prepare(ServerLevel level, ChunkSnapshot source, boolean mirror) throws Exception {
-        long started=System.nanoTime();
+        long started=TerrainMetrics.start();
         try { return prepareMeasured(level, source, mirror); }
-        finally { TerrainMetrics.record("prepare",System.nanoTime()-started); }
+        finally { TerrainMetrics.finish("prepare",started); }
     }
 
     private static Prepared prepareMeasured(ServerLevel level, ChunkSnapshot source, boolean mirror) throws Exception {
@@ -146,7 +135,7 @@ final class TerrainTransfer {
         if (!mirror) source = BlockPayloads.project(source, Nexus.VERSION);
         source = BlockContext.repairPending(source); ChunkSnapshot bounds = source;
         NativeStates.Context context = NativeStates.context();
-        Predicate<ResourceLocation> registeredLoot = id -> NativeStates.hasLootTable(level.getServer(), id);
+        Predicate<ResourceLocation> registeredLoot = id -> ForgeWorldAdapter.hasLootTable(level.getServer(), id);
         RecipeManager recipes = level.getRecipeManager();
         BlockStateCompatibility.Report report = new BlockStateCompatibility.Report(source.version, Nexus.VERSION);
         BlockState[] palette = new BlockState[source.palette.size()];
@@ -177,9 +166,7 @@ final class TerrainTransfer {
                         tag.putInt("x", pos.getX()); tag.putInt("y", pos.getY()); tag.putInt("z", pos.getZ());
                         readPayload(entity, tag, registeredLoot, recipes, level);
                     } else if (entity != null) {
-                        NativeBookDisplays.verifyMissingPayload(entity);
-                        NativeJukeboxRecord.verifyMissingPayload(entity);
-                        NativeArchaeology.verifyMissingPayload(entity);
+                        verifyMissingPayload(entity);
                     }
                 } catch (Exception incompatible) { unknown = true; }
                 if (unknown) {
@@ -214,167 +201,11 @@ final class TerrainTransfer {
         return false;
     }
 
-    static CompoundTag capturePayload(BlockEntity entity) {
-        Level level = entity.getLevel();
-        return capturePayload(entity, entity.getClass() == CampfireBlockEntity.class && level != null ? level.getRecipeManager() : null);
-    }
-
-    static CompoundTag capturePayload(BlockEntity entity, RecipeManager recipes) {
-        CompoundTag tag = entity.saveWithFullMetadata();
-        if (EndGatewayPayloads.ID.equals(tag.getString("id"))) {
-            NativeEndGateway.capture(entity, tag);
-            return tag;
-        }
-        if (entity.getClass() == ConduitBlockEntity.class) {
-            NativeConduit.capture((ConduitBlockEntity) entity, tag);
-            return tag;
-        }
-        if (entity.getClass() == BeaconBlockEntity.class) {
-            try {
-                NativeBeacon.capture(tag);
-            } catch (IOException unverified) {
-                tag.putBoolean(BeaconPayloads.UNVERIFIED, true);
-            }
-            return tag;
-        }
-        if (entity.getClass() == ShulkerBoxBlockEntity.class) {
-            try {
-                NativeShulker.captureTile(tag);
-            } catch (Exception malformed) {
-                // Keep a malformed or disallowed inventory in the original whole tile.
-            }
-            return tag;
-        }
-        if (ArchaeologyPayloads.isTile(tag.getString("id"))) {
-            NativeArchaeology.capture(entity, tag);
-            return tag;
-        }
-        int slots = BlockPayloads.containerSlots(tag.getString("id"));
-        try {
-            if(slots==0 && tag.contains("Items"))slots=BlockPayloads.genericContainerSlots(tag.toString());
-            if (entity.getClass() == LecternBlockEntity.class) NativeBookDisplays.capture((LecternBlockEntity) entity, tag);
-            if (entity.getClass() == JukeboxBlockEntity.class) NativeJukeboxRecord.capture(tag);
-            if (slots > 0) {
-                ItemTransfer.normalizeContainerItems(tag, slots);
-                if (entity.getClass() == CampfireBlockEntity.class)
-                    NativeCampfireRecipes.capture((CampfireBlockEntity) entity, tag, recipes, entity.getLevel());
-            }
-        } catch (Exception malformed) {
-            // Keep the raw payload so a target can preserve the entire incompatible tile.
-        }
-        return tag;
-    }
-
-    static void readPayload(BlockEntity entity, CompoundTag tag, Predicate<ResourceLocation> registeredLoot, RecipeManager recipes)
-            throws Exception {
-        readPayload(entity, tag, registeredLoot, recipes, null);
-    }
-
-    private static void readPayload(BlockEntity entity, CompoundTag tag, Predicate<ResourceLocation> registeredLoot, RecipeManager recipes,
-            Level level) throws Exception {
-        String id = tag.getString("id");
-        if (!NativeStates.blockEntityId(entity).equals(id))
-            throw new IOException("Incompatible entity type");
-        if (EndGatewayPayloads.ID.equals(id)) {
-            NativeEndGateway.read(entity, tag);
-            return;
-        }
-        ItemTransfer.Destination items = new ItemTransfer.Destination(level, registeredLoot);
-        if (ArchaeologyPayloads.isTile(id)) {
-            NativeArchaeology.read(entity, tag, items);
-            return;
-        }
-        if (ShulkerPayloads.ID.equals(id)) {
-            if (entity.getClass() != ShulkerBoxBlockEntity.class) throw new IOException("Unsupported native shulker implementation");
-            NativeShulker.read((ShulkerBoxBlockEntity) entity, tag, items);
-            return;
-        }
-        if (ConduitPayloads.ID.equals(id)) {
-            if (entity.getClass() != ConduitBlockEntity.class) throw new IOException("Unsupported native conduit implementation");
-            NativeConduit.read((ConduitBlockEntity) entity, tag);
-            return;
-        }
-        if (BeaconPayloads.ID.equals(id)) {
-            if (entity.getClass() != BeaconBlockEntity.class) throw new IOException("Unsupported native beacon implementation");
-            NativeBeacon.read((BeaconBlockEntity) entity, tag);
-            return;
-        }
-        if (NativeBookDisplays.LECTERN.equals(id)) {
-            if (entity.getClass() != LecternBlockEntity.class) throw new IOException("Unsupported native lectern implementation");
-            NativeBookDisplays.read((LecternBlockEntity) entity, tag, level);
-            return;
-        }
-        if (JukeboxPayloads.ID.equals(id)) {
-            if (entity.getClass() != JukeboxBlockEntity.class) throw new IOException("Unsupported native jukebox implementation");
-            NativeJukeboxRecord.read((JukeboxBlockEntity) entity, tag, level);
-            return;
-        }
-        if (CampfirePayloads.ID.equals(id)) {
-            if (entity.getClass() != CampfireBlockEntity.class) throw new IOException("Unsupported native campfire implementation");
-            NativeCampfireRecipes.read((CampfireBlockEntity) entity, tag, recipes, level);
-            return;
-        }
-        int slots = BlockPayloads.containerSlots(id);
-        boolean generic=slots==0 && tag.contains("Items");
-        if(generic)slots=BlockPayloads.genericContainerSlots(tag.toString());
-        RecipeType<?> furnaceType = furnaceRecipeType(id);
-        CompoundTag nativeTag;
-        if (slots > 0) {
-            if (tag.contains("LootTable")) {
-                ResourceLocation loot = tag.contains("LootTable", Tag.TAG_STRING)
-                        ? ResourceLocation.tryParse(tag.getString("LootTable")) : null;
-                // Opening a native container consumes even an unresolved loot-table reference.
-                if (loot == null || (!BuiltInLootTables.EMPTY.equals(loot) && !registeredLoot.test(loot)))
-                    throw new IOException("Unavailable container loot table");
-            }
-            if (furnaceType != null) verifyRecipeLedger(tag, recipes, furnaceType);
-            ItemTransfer.normalizeContainerItems(tag, slots);
-            nativeTag = ItemTransfer.decodeContainerItems(tag, items);
-            boolean active = furnaceType != null && (tag.getInt("BurnTime") > 0 || tag.getInt("CookTime") > 0)
-                    || "minecraft:brewing_stand".equals(id) && tag.getInt("BrewTime") > 0;
-            if (active) for (Tag stack : nativeTag.getList("Items", Tag.TAG_COMPOUND)) {
-                if (ItemTransfer.ID.equals(((CompoundTag) stack).getString("id")))
-                    throw new IOException("An active recipe has an unavailable inventory stack");
-            }
-        } else nativeTag = tag.copy();
-        if (NativeBookDisplays.BOOKSHELF.equals(id)) NativeBookshelves.read(entity, nativeTag, level);
-        else entity.load(nativeTag);
-        CompoundTag saved = entity.saveWithFullMetadata();
-        if (generic && BlockPayloads.genericContainerSlots(saved.toString())!=slots)
-            throw new IOException("The native container dropped its Items list");
-        if (slots > 0) ItemTransfer.normalizeContainerItems(saved, slots);
-        if (furnaceType != null && !tag.getCompound("RecipesUsed").equals(saved.getCompound("RecipesUsed")))
-            throw new IOException("Cooking experience ledger changed during load");
-        if (!Nexus.preservesNbt(tag, saved)) throw new IOException("Entity payload would lose data");
-    }
-
-    private static RecipeType<?> furnaceRecipeType(String id) {
-        return switch (id) {
-            case "minecraft:furnace" -> RecipeType.SMELTING;
-            case "minecraft:blast_furnace" -> RecipeType.BLASTING;
-            case "minecraft:smoker" -> RecipeType.SMOKING;
-            default -> null;
-        };
-    }
-
-    private static void verifyRecipeLedger(CompoundTag payload, RecipeManager recipes, RecipeType<?> expected) throws IOException {
-        if (!payload.contains("RecipesUsed")) return;
-        if (!payload.contains("RecipesUsed", Tag.TAG_COMPOUND)) throw new IOException("Invalid cooking experience ledger");
-        CompoundTag ledger = payload.getCompound("RecipesUsed");
-        for (String name : ledger.getAllKeys()) {
-            ResourceLocation recipeId = ResourceLocation.tryParse(name);
-            // Native experience claiming skips missing recipes and clears the entire ledger.
-            if (!ledger.contains(name, Tag.TAG_INT) || ledger.getInt(name) <= 0 || recipeId == null || recipes == null
-                    || recipes.byKey(recipeId).filter(recipe -> recipe instanceof AbstractCookingRecipe && recipe.getType() == expected).isEmpty())
-                throw new IOException("Unavailable cooking experience recipe " + name);
-        }
-    }
-
     /** Caller must hold the chunk behind the load barrier and finish lighting before release. */
     static void apply(ServerLevel level, LevelChunk chunk, Prepared prepared) throws Exception {
-        long started=System.nanoTime();
+        long started=TerrainMetrics.start();
         try { applyMeasured(level, chunk, prepared); }
-        finally { TerrainMetrics.record("apply",System.nanoTime()-started); }
+        finally { TerrainMetrics.finish("apply",started); }
     }
 
     private static void applyMeasured(ServerLevel level, LevelChunk chunk, Prepared prepared) throws Exception {
@@ -405,7 +236,7 @@ final class TerrainTransfer {
             if (y < (prepared.source.y0 >> 2) || y >= ((prepared.source.y0 + prepared.source.sizeY) >> 2)) return chunk.getNoiseBiome(x, y, z);
             return prepared.biomes.get(prepared.appliedBiomes[((y - (prepared.source.y0 >> 2)) * 16 + z * 4 - z0) * 16 + x * 4 - x0]);
         }, null);
-        Heightmap.primeHeightmaps(chunk, ChunkStatus.FULL.heightmapsAfter());
+        ModernPlatform.primeHeights(chunk);
         chunk.setLightCorrect(false);
         if (writable) chunk.setUnsaved(true);
     }

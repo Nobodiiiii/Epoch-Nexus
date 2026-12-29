@@ -57,5 +57,5 @@ public final class DamagingProjectilePayload {
 
     private static boolean renderItem(String version) { return "1.16.5".equals(version) || byteStrength(version); }
 
-    private static boolean byteStrength(String version) { return "1.18.2".equals(version) || "1.20.1".equals(version); }
+    private static boolean byteStrength(String version) { return GameVersion.supports(version, GameVersion.Feature.BYTE_FIREBALL_POWER); }
 }

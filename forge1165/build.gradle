@@ -1,0 +1,108 @@
+plugins {
+    id 'net.minecraftforge.gradle' version '6.0.54'
+}
+
+ext.gameVersion = '1.16.5'
+ext.forgeVersion = '36.2.42'
+apply from: '../gradle/portable.gradle'
+minecraft { mappings channel: 'official', version: gameVersion }
+dependencies { minecraft "net.minecraftforge:forge:${gameVersion}-${forgeVersion}" }
+tasks.named('jar', Jar) { finalizedBy 'reobfJar' }
+sourceSets.main.resources.srcDir '../src/shared/resources'
+tasks.named('processResources') {
+    from('../src/modern/resources') { include 'META-INF/coremods.json' }
+    filesMatching('data/epoch_nexus/recipes/*.json') {
+        filter { line -> line.replace('minecraft:amethyst_shard', 'minecraft:ender_pearl') }
+    }
+}
+
+// Keep the Java 8 session and world algorithms single-sourced. Only rebind game
+// identifiers here. Different APIs and behavior live in the native adapter.
+def aliases = file('src/main/legacy.properties')
+def shared = tasks.register('mapLegacySources', Sync) {
+    inputs.file aliases
+    inputs.file project.buildFile
+    def names = new Properties()
+    aliases.withReader('UTF-8') { names.load(it) }
+    from('../src/legacy/java') {
+        ['World','Box','Terrain','Drops','Player','Avatar','Interaction','Mining','Pick','Items','Resources','Port',
+         'Receipts','Buffer','Runtime','Audio','Commands','Input','Screens','Tuners','InteractionSpace','Frames',
+         'Hotbar','Hooks','MobTerrain'].each { include "**/Legacy${it}.java" }
+        filteringCharset = 'UTF-8'
+        eachFile { entry ->
+
+            filter { String line ->
+                if (line == 'import net.minecraft.client.gui.GuiScreen;' ||
+                    line == 'import net.minecraft.client.gui.GuiButton;') return null
+                line = line.replace('net.minecraft.world.WorldServer', 'net.minecraft.world.server.ServerWorld')
+                    .replace('class LegacyMobTerrain extends ZoneWorld', 'class LegacyMobTerrain extends ZonePlayerIndex')
+                    .replace('observer = new LegacyView(entity);','observer = LegacyView.observer(entity,observerSample);')
+                    .replace('item.motionX=v.x(); item.motionY=v.y(); item.motionZ=v.z();','item.setDeltaMovement(v.x(),v.y(),v.z());')
+                    .replace('LegacyBindings.rule(world.getGameRules(),"spectatorsGenerateChunks")',
+                             'world.getGameRules().getBoolean(net.minecraft.world.GameRules.RULE_SPECTATORSGENERATECHUNKS)')
+                    .replace('return org.lwjgl.opengl.Display.isFullscreen() ? "display_fullscreen" : "display_windowed";',
+                             'return LegacyControls.borderless() ? "glfw_borderless" : controls.fullscreen() ? "glfw_fullscreen" : "glfw_windowed";')
+                    .replace('net.minecraft.inventory.Container;', 'net.minecraft.inventory.container.Container;')
+                    .replace('net.minecraft.client.gui.inventory.', 'net.minecraft.client.gui.screen.inventory.')
+                    .replace('net.minecraft.client.gui.GuiMainMenu;', 'net.minecraft.client.gui.screen.MainMenuScreen;')
+                    .replace('net.minecraft.client.gui.*;', 'net.minecraft.client.gui.*; import net.minecraft.client.gui.screen.*;')
+                    .replace('mc::shutdown','mc::stop')
+                    .replace('EntryScreen extends GuiScreen', 'EntryScreen extends PanelScreen')
+                    .replace('net.minecraft.client.gui.GuiButton', 'LegacyButton')
+                    .replace('font.listFormattedStringToWidth(', 'LegacyBindings.lines(font,')
+                    .replace('org.lwjgl.opengl.Display.swapBuffers()', 'org.lwjgl.glfw.GLFW.glfwSwapBuffers(mc.getWindow().getWindow())')
+                    .replace('org.lwjgl.LWJGLException', 'RuntimeException')
+                    .replace('org.lwjgl.opengl.Display.isActive()', 'mc.isWindowActive()')
+                    .replace('Display.isActive()', 'mc.isWindowActive()')
+                    .replace('org.lwjgl.input.Keyboard.KEY_ESCAPE','org.lwjgl.glfw.GLFW.GLFW_KEY_ESCAPE')
+                    .replace('import org.lwjgl.opengl.Display;', 'import org.lwjgl.glfw.GLFW;')
+                    .replace('import net.minecraft.client.renderer.OpenGlHelper;', '')
+                    .replace('OpenGlHelper.isFramebufferEnabled()', '(mc.getMainRenderTarget().frameBufferId > 0)')
+                    .replace('Display.isVisible()', 'LegacyBindings.visible(mc)')
+                    .replace('Display.getWidth()', 'mc.getWindow().getWidth()')
+                    .replace('Display.getHeight()', 'mc.getWindow().getHeight()')
+                    .replace('com.nobodiiiii.nexus.hooks.LegacyTransformer.', 'LegacyNative.')
+                    .replace('new net.minecraft.nbt.NBTTagDouble(', 'net.minecraft.nbt.DoubleNBT.valueOf(')
+                    .replace('mc.inGameHasFocus','mc.mouseHandler.isMouseGrabbed()')
+                    .replace('getKeyCode()', 'getKey().getValue()')
+                    .replace('I18n.format', 'I18n.get').replace('I18n::format','I18n::get')
+                line.replaceAll(/"([^"\\]|\\.)*"|\/\/.*|[a-zA-Z_$][a-zA-Z0-9_$]*/) { token, ignored ->
+                    names.getProperty(token, token)
+                }
+            }
+        }
+    }
+    into layout.buildDirectory.dir('generated/legacySources')
+}
+sourceSets.main.java.srcDir shared
+
+sourceSets {
+    legacyAudit {
+        java.srcDirs 'src/legacyAudit/java', '../src/audit/terrain/java'
+        compileClasspath += sourceSets.main.output + sourceSets.main.compileClasspath
+        runtimeClasspath += sourceSets.main.output + sourceSets.main.compileClasspath
+    }
+}
+tasks.named('compileLegacyAuditJava', JavaCompile) {
+    source file('../src/audit/legacy/java/com/nobodiiiii/nexus/HandlerChecks.java')
+}
+['LegacyNativeAudit','LegacyHookAudit'].each { check ->
+    def run = tasks.register(check.uncapitalize(), JavaExec) {
+        dependsOn 'legacyAuditClasses'
+        javaLauncher = javaToolchains.launcherFor { languageVersion = JavaLanguageVersion.of(8) }
+        classpath = sourceSets.legacyAudit.runtimeClasspath
+        mainClass = "com.nobodiiiii.nexus.${check}"
+        jvmArgs '-Xverify:all', '-ea', '-Dfile.encoding=UTF-8'
+        workingDir = layout.buildDirectory
+        if (check == 'LegacyHookAudit') {
+            dependsOn 'reobfJar'
+            def forge = gameVersion + '-' + forgeVersion
+            args new File(gradle.gradleUserHomeDir,
+                "caches/forge_gradle/minecraft_user_repo/net/minecraftforge/forge/${forge}/forge-${forge}-srg.jar"),
+                tasks.named('jar', Jar).get().archiveFile.get().asFile
+        }
+    }
+    tasks.named('nexusAudit') { dependsOn run }
+}
+
+tasks.register('nexusQuick') { dependsOn 'legacyHookAudit' }

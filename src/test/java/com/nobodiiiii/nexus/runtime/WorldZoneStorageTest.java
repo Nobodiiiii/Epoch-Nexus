@@ -19,10 +19,10 @@ import com.nobodiiiii.nexus.bridge.SavedWorld;
 import com.nobodiiiii.nexus.bridge.ZoneMountSpec;
 import com.nobodiiiii.nexus.zone.ZoneBounds;
 import com.nobodiiiii.nexus.zone.ZoneControlChannel;
-import com.nobodiiiii.nexus.zone.ZoneFrameWire;
+import com.nobodiiiii.nexus.zone.ZoneEnvironmentWire;
+import com.nobodiiiii.nexus.zone.ZoneProtocol;
 import com.nobodiiiii.nexus.zone.ZoneViewChannel;
 import com.nobodiiiii.nexus.zone.ZoneMotionSignal;
-import com.nobodiiiii.nexus.zone.ZoneSoundEvent;
 import com.nobodiiiii.nexus.bridge.WorldService;
 
 import java.nio.file.Files;
@@ -255,7 +255,7 @@ public final class WorldZoneStorageTest {
             boolean unsupported = false;
             try { call(db, "zoneCreate", unsupportedTarget); }
             catch (IllegalArgumentException expected) { unsupported = true; }
-            check(unsupported, "新时区只接受已发布的双版适配器");
+            check(unsupported, "整列存储拒绝仅支持原生区域的 1.16.5");
 
             String request = id();
             check(call(db, "zoneCreate", create, request).equals(call(db, "zoneCreate", create, request)), "创建回执丢失可原样重试");
@@ -406,7 +406,7 @@ public final class WorldZoneStorageTest {
                 nativePlayerReceipt(root, world, client);
                 nativeMotionRelay(client);
                 check(number(client.callZone("zoneStatus", new JsonObject(), UUID.randomUUID()).getAsJsonObject(), "schema") == 3,
-                    "协议 7 可查询旧世界的时区状态");
+                    "协议 " + ZoneProtocol.VERSION + " 可查询旧世界的时区状态");
                 client.call("transfer", object("owner", "A", "expected", 0));
                 ChunkStore original = new ChunkStore(root, world, DIM, 0, 1);
                 ChunkStore main = new ChunkStore(root, world, DIM, 0, 1, "main", "A");
@@ -467,7 +467,7 @@ public final class WorldZoneStorageTest {
 
                 boolean rejected = false;
                 try { client.state(); }
-                catch (WorldService.Conflict conflict) { rejected = conflict.getMessage().contains("协议 7"); }
+                catch (WorldService.Conflict conflict) { rejected = conflict.getMessage().contains("协议 " + ZoneProtocol.VERSION); }
                 check(rejected, "协议 6 客户端经真实 WorldServer RPC 拒绝挂载");
 
                 client.enableZoneReads();
@@ -481,7 +481,7 @@ public final class WorldZoneStorageTest {
                 var mainClimate = new ZoneViewChannel(client, prewarm, "A");
                 var specialClimate = new ZoneViewChannel(client, prewarm, "B");
                 client.callZone("zoneBindPreview", host("session", prewarm, "zoneId", abandoned, "scopeEpoch", 1), UUID.randomUUID());
-                var weather = new ZoneFrameWire.Environment(1, 620, 0.8f, 0.2f, true, true);
+                var weather = new ZoneEnvironmentWire.Environment(1, 620, 0.8f, 0.2f, true, true);
                 check(mainClimate.publish(weather) && specialClimate.environmentAfter(0).dayTime == 620
                     && !specialClimate.publish(weather),
                     "未激活时区只转发主区环境");
@@ -676,17 +676,7 @@ public final class WorldZoneStorageTest {
         String views = "crossing-" + UUID.randomUUID();
         var mainView = coordinator.bindViews(views, specialLease.scopeId);
         var specialView = new ZoneViewChannel(client, views, specialLease.owner);
-        var specialSound = sound(-8, 1);
-        check(!mainView.publishSounds(List.of(specialSound)) && !specialView.publishSounds(List.of(sound(8, 1), sound(-8, 2))),
-            "声源位置和玩家代次必须与当前绑定一致");
-        check(specialView.publishSounds(List.of(specialSound, specialSound)) && specialView.publishSounds(List.of(specialSound))
-            && specialView.soundsAfter(0).isEmpty(), "只转发被动侧的声源并按事件标识去重");
-        var sounds = mainView.soundsAfter(0);
-        check(sounds.size() == 1 && sounds.get(0).sound.id.equals(specialSound.id)
-            && mainView.soundsAfter(sounds.get(0).sequence).isEmpty(), "当前监听者只收到一次空间音频");
-        var waitingSound = sound(-8, 1);
-        check(specialView.publishSounds(List.of(waitingSound)), "越界前允许暂存当前代次的声音");
-        var weather = new ZoneFrameWire.Environment(10, 192, 0.4f, 0.2f, true, true);
+        var weather = new ZoneEnvironmentWire.Environment(10, 192, 0.4f, 0.2f, true, true);
         check(!specialView.publish(weather) && mainView.publish(weather) && !mainView.publish(weather)
             && specialView.environmentAfter(0).dayTime == 192 && specialView.environmentAfter(10) == null,
             "昼夜与天气只由主区发布，旧天气样本丢弃");
@@ -699,15 +689,7 @@ public final class WorldZoneStorageTest {
             grant = coordinator.cross(source, target, input++, safe);
             check(grant.authority().playerEpoch == oldEpoch + 1 && target.scope().equals(grant.authority().scope)
                 && grant.snapshot().equals(state) && main.active != special.active, "折返保持单玩家写权与原位状态");
-            if (i == 0) {
-                coordinator.bindViews(views, specialLease.scopeId);
-                var newSound = sound(8, 2);
-                check(specialView.soundsAfter(0).isEmpty() && !mainView.publishSounds(List.of(sound(8, 1)))
-                    && mainView.publishSounds(List.of(newSound)) && mainView.soundsAfter(0).isEmpty(),
-                    "交接清空旧声场，源端不能作为监听者读取新声场");
-                var newSounds = specialView.soundsAfter(sounds.get(0).sequence);
-                check(newSounds.size() == 1 && newSounds.get(0).sound.id.equals(newSound.id), "新代次接管时反向转发保持唯一序号");
-            }
+            if (i == 0) coordinator.bindViews(views, specialLease.scopeId);
             check(!coordinator.route(source.scope(), oldEpoch, input) && coordinator.route(target.scope(), oldEpoch + 1, input)
                 && !coordinator.route(target.scope(), oldEpoch + 1, input), "新拥有者接收一次输入，旧代次和重复序号均拒绝");
             grant = coordinator.acknowledge(target.scope(), oldEpoch + 1, input++);
@@ -766,12 +748,6 @@ public final class WorldZoneStorageTest {
         long revision = client.callZone("revision", protocol("x", -1, "z", 0), UUID.randomUUID()).getAsLong();
         client.callZone("zoneArchive", host("zoneId", zoneId, "scopeEpoch", b.scopeEpoch(), "expectedRevision", revision), UUID.randomUUID());
     }
-
-    private static ZoneSoundEvent sound(double x, long epoch) {
-        return new ZoneSoundEvent(UUID.randomUUID(), "minecraft:block.stone.step", ZoneSoundEvent.Category.BLOCKS,
-            epoch, x, 64, 8, 0.8f, 1.25f, true);
-    }
-
 
     private static final class ResidentPlayer implements ZonePlayerHandoff.NativePlayer {
         private JsonObject residentState;
@@ -882,7 +858,7 @@ public final class WorldZoneStorageTest {
     private static String id() { return UUID.randomUUID().toString(); }
     private static JsonObject host(Object... args) { return join(lease("A", "main", 2), object(args)); }
     private static JsonObject lease(String owner, String scope, long epoch) { return protocol("owner", owner, "epoch", 1, "scopeId", scope, "scopeEpoch", epoch); }
-    private static JsonObject protocol(Object... args) { return join(object("zoneProtocol", 7), object(args)); }
+    private static JsonObject protocol(Object... args) { return join(object("zoneProtocol", ZoneProtocol.VERSION), object(args)); }
 
     private static JsonObject join(JsonObject first, JsonObject second) {
         JsonObject out = first.deepCopy();

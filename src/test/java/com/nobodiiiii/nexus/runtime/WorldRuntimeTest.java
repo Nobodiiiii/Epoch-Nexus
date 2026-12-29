@@ -59,8 +59,9 @@ public final class WorldRuntimeTest {
         Files.write(journal, new byte[]{0x4e, 0x58, 0x4a}, java.nio.file.StandardOpenOption.APPEND);
         try (var db = connect(root)) {
             check(state(db).world().equals(world), "Partial record recovered the last complete transaction");
+            check(Files.size(journal) == committed + 3, "Opening a world never rewrites the journal");
         }
-        check(Files.size(journal) == committed, "Partial record was removed");
+        check(Files.size(journal) == committed, "Partial record was removed on close");
         byte[] damaged = Files.readAllBytes(journal);
         damaged[damaged.length - 1] ^= 1;
         Path corrupt = Files.createDirectory(root.resolve("corrupt"));

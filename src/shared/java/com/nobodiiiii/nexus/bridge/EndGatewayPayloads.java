@@ -9,7 +9,6 @@ public final class EndGatewayPayloads {
     private EndGatewayPayloads() {}
 
     public static boolean supported(String version) {
-        return "1.12.2".equals(version) || "1.16.5".equals(version)
-                || "1.18.2".equals(version) || "1.20.1".equals(version);
+        return GameVersion.supports(version, GameVersion.Feature.END_GATEWAY);
     }
 }

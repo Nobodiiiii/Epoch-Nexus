@@ -21,8 +21,19 @@ public final class ZoneTunerPlanTest {
         initial.update(new View(List.of(PEER), Set.of(), "", "connected", "", true, true));
         check(initial.action() == null && initial.canCycle(), "须先选版本");
         initial.cycle();
+        check(initial.action().name().equals("createBox") && initial.action().bounds().isChunkPart()
+            && initial.action().chunk().equals(new ChunkKey(-1, 0)), "全新存档的区块调谐器使用原生整列");
+        var archived = new View(List.of(PEER), Set.of(), "", "connected", "", true, true, null, ZoneBounds.Kind.BLOCK_BOX);
+        initial.update(archived);
         var a = initial.action();
-        check(a.createsZone() && initial.chunk().equals(new ChunkKey(-1, 0)) && a.bounds().isChunkPart()
+        var grid = new ZonePanelState();
+        grid.update(archived);
+        grid.select(PEER);
+        grid.add(initial.chunk());
+        var archivedAdd = grid.confirm();
+        check(archivedAdd.name().equals("createBox") && archivedAdd.bounds().isChunkPart()
+            && archivedAdd.bounds().minY == -64 && archivedAdd.bounds().maxY == 320, "原生存档归档后地图仍使用原生区块");
+        check(a.name().equals("createBox") && initial.chunk().equals(new ChunkKey(-1, 0)) && a.bounds().isChunkPart()
             && a.bounds().contains(-1, -64, 0) && a.bounds().contains(-16, 319, 15)
             && !a.bounds().contains(0, 80, 0) && a.request().equals(initial.action().request()), "锁定脚下完整区块和本次请求");
         var manifest = new BlockBoxManifest(a.request(), a.bounds(), "host", PEER.id(), PEER.version(), State.ACTIVE, 3, 1);
@@ -33,9 +44,10 @@ public final class ZoneTunerPlanTest {
         var b = second.action();
         check(!b.request().equals(a.request()) && b.createsZone() && b.name().equals("createBox") && b.value().equals("peer"), "新草稿独立确认并共用实例");
         var columnPlan = new ZoneTunerPlan(chunk, true, null, null);
-        columnPlan.update(new View(List.of(PEER), Set.of(new ChunkKey(1, 0)), PEER.id(), "connected", "", true, true));
+        columnPlan.update(new View(List.of(PEER), Set.of(), PEER.id(), "connected", "", true, true,
+            new Box(UUID.randomUUID(), ZoneBounds.nativeColumn(new ChunkKey(1, 0), PEER.version(), UUID.randomUUID()), "ACTIVE")));
         columnPlan.cycle();
-        check(columnPlan.action().name().equals("create") && columnPlan.action().createsZone(), "区块列新增同样在后台进行");
+        check(columnPlan.action().name().equals("createBox") && columnPlan.action().createsZone(), "区块列新增同样在后台进行");
         var edit = BlockBoxManifest.read(manifest.edit(b.bounds(), true).json());
         var creating = view(edit);
         var failure = "目标版本缺少原生方块属性 minecraft:oak_leaves waterlogged";
@@ -49,6 +61,18 @@ public final class ZoneTunerPlanTest {
             "取消新增只撤销本次范围");
         var live = BlockBoxManifest.read(edit.transition(State.ACTIVE).json());
         var bounds = live.bounds();
+        var add = new ZonePanelState.Action("create", new ChunkKey(2, 0), PEER.id())
+            .forNativeWorld(live.zoneId(), bounds, live.targetVersion());
+        check(add.name().equals("createBox") && add.bounds().isChunkPart() && add.bounds().minX == 32
+            && add.request().equals(add.bounds().partId()), "命令与调谐器使用同一整列规则");
+        var remove = new ZonePanelState.Action("unlock", initial.chunk(), "")
+            .forNativeWorld(live.zoneId(), bounds, live.targetVersion());
+        check(remove.name().equals("releasePart") && remove.bounds().partId().equals(a.request())
+            && remove.chunk() == null && remove.value().equals(live.zoneId().toString()), "按坐标释放仍锁定原生时区标识");
+        try {
+            new ZonePanelState.Action("unlock", new ChunkKey(0, 0), "").forNativeWorld(live.zoneId(), bounds, live.targetVersion());
+            throw new AssertionError("不能按区块坐标释放三维范围");
+        } catch (IllegalArgumentException expected) {}
         check(live.zoneId().equals(manifest.zoneId()) && bounds.parts().size() == 2 && bounds.contains(-1, 60, 5)
             && bounds.contains(5, 66, 4) && !bounds.contains(2, 66, 4) && !bounds.contains(5, 80, 4)
             && bounds.classifySection(0, 5, 0) == ZoneBounds.RegionRelation.OUTSIDE, "共享时区保留间隙和高度");

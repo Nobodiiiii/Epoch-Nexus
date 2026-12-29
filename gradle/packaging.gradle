@@ -1,0 +1,57 @@
+version = file('../VERSION').getText('UTF-8').trim()
+// A content hash survives unrelated Git commits. The archive hash is recorded
+// externally after reobfuscation and measured again by the running instance.
+def identity = tasks.register('nexusBuildIdentity') {
+    def revision = providers.gradleProperty('nexusRevision').orElse('development')
+    def source = providers.gradleProperty('nexusSource').orElse('unverified')
+    def output = layout.buildDirectory.dir('generated/nexusIdentity')
+    inputs.property 'revision', revision
+    inputs.property 'source', source
+    inputs.property 'game', gameVersion
+    outputs.dir output
+    doLast {
+        def file = output.get().file('META-INF/nexus-build.properties').asFile
+        file.parentFile.mkdirs()
+        file.setText("game=${gameVersion}\nrevision=${revision.get()}\nsource=${source.get()}\n", 'US-ASCII')
+    }
+}
+tasks.named('processResources') {
+    filteringCharset = 'UTF-8'
+    from identity
+    inputs.property 'nexusVersion', project.version
+    filesMatching(['META-INF/mods.toml', 'META-INF/neoforge.mods.toml']) { expand(nexusVersion: project.version) }
+}
+group = 'com.nobodiiiii'
+base { archivesName = "epoch_nexus-${gameVersion}" }
+tasks.withType(JavaCompile).configureEach { options.encoding = 'UTF-8' }
+tasks.withType(AbstractArchiveTask).configureEach {
+    preserveFileTimestamps = false
+    reproducibleFileOrder = true
+}
+tasks.named('jar', Jar).configure {
+    from '../LICENSE', '../THIRD_PARTY_NOTICES'
+    from(['../licenses/Apache-2.0.txt', '../licenses/Borderless-MIT.txt']) { into 'META-INF/THIRD-PARTY-LICENSES' }
+    def bridgeDir = providers.gradleProperty('nexusGpuBridgeDir')
+    if (bridgeDir.isPresent()) {
+        def nativePath = 'META-INF/nexus-native/windows-x86_64/'
+        from(file(bridgeDir.get())) {
+            include nativePath + 'nexus_gpu_bridge.dll', nativePath + 'manifest.json'
+        }
+    }
+}
+
+// The independent builds emit native NBT samples. Reuse their exact test classpaths
+// to verify all other samples once every writer has finished.
+def terrainSamples = providers.gradleProperty('nexusTerrainSamples')
+if (terrainSamples.isPresent()) {
+    tasks.withType(JavaExec).configureEach { task ->
+        if (task.name in ['blockBoxProxyBridgeTest', 'legacyNativeAudit']) {
+            def output = file(terrainSamples.get())
+            systemProperty 'nexus.audit.writeTerrain', new File(output, gameVersion + '.nbt').absolutePath
+            doFirst {
+                output.mkdirs()
+                new File(output, gameVersion + '.classpath').setText(task.classpath.asPath, 'UTF-8')
+            }
+        }
+    }
+}

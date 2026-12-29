@@ -23,7 +23,7 @@ extern "C" void abi_entry() {
     ReleaseSRWLockExclusive(&lock);
     expect(TryAcquireSRWLockExclusive(&lock) != 0, "released SRW lock is available");
     ReleaseSRWLockExclusive(&lock);
-    expect(ngb_abi_version() == 1, "ABI version");
+    expect(ngb_abi_version() == 2, "ABI version");
     expect(sizeof(NgbCapsV1) == 32 && sizeof(NgbDescV1) == 64 && sizeof(NgbShareV1) == 240
         && sizeof(NgbViewV1) == 48 && sizeof(NgbCompletionV1) == 96 && sizeof(NgbStatsV1) == 72, "all v1 structure sizes");
     expect(offsetof(NgbShareV1, tex) == 48 && offsetof(NgbShareV1, ready_fence) == 176
@@ -38,6 +38,8 @@ extern "C" void abi_entry() {
     expect(ngb_window_info(&window) == NGB_UNSUPPORTED && !window.hwnd
         && ngb_window_transfer(0, 1, NGB_WINDOW_ALIGN) == NGB_BAD_ARGUMENT
         && ngb_window_transfer(0, 1, NGB_WINDOW_PARK) == NGB_BAD_ARGUMENT
+        && ngb_window_transfer(0, 1, NGB_WINDOW_PASS) == NGB_BAD_ARGUMENT
+        && ngb_window_transfer(1, GetCurrentProcessId(), NGB_WINDOW_PASS) == NGB_BAD_ARGUMENT
         && ngb_window_transfer(1, GetCurrentProcessId(), NGB_WINDOW_RAISE) == NGB_BAD_ARGUMENT
         && ngb_window_key(0) == NGB_BAD_ARGUMENT && ngb_window_key(30) == NGB_STALE, "window identity and foreground checks");
     NgbCapsV1 caps{};
@@ -47,8 +49,21 @@ extern "C" void abi_entry() {
     NgbDescV1 desc{};
     ngb_stream stream = 0;
     expect(ngb_open_producer(&desc, &stream) == NGB_BAD_ABI, "descriptor v1 header");
-    desc = {sizeof(desc), NGB_ABI, NGB_EXT, NGB_SCENE, 16, 16, 3, 3, {NGB_RGBA8, NGB_R32F, NGB_RGBA8}, 1, 1};
-    expect(ngb_open_producer(&desc, &stream) == NGB_UNSUPPORTED && stream == 0, "no producer without GL");
+    desc = {sizeof(desc), 1, NGB_EXT, NGB_SCENE, 16, 16, 3, 4, {NGB_RGBA8, NGB_R32F, NGB_RGBA8, NGB_RGBA8}, 1, 1};
+    expect(ngb_open_producer(&desc, &stream) == NGB_BAD_ABI, "previous ABI rejected");
+    desc.abi = NGB_ABI;
+    expect(ngb_open_producer(&desc, &stream) == NGB_UNSUPPORTED && stream == 0, "four-plane SCENE accepted without a GL context");
+    desc.plane_count = 3;
+    desc.format[3] = 0;
+    expect(ngb_open_producer(&desc, &stream) == NGB_BAD_ARGUMENT, "three-plane SCENE rejected");
+    desc.plane_count = 4;
+    desc.format[3] = NGB_R32F;
+    expect(ngb_open_producer(&desc, &stream) == NGB_BAD_ARGUMENT, "solid backing requires RGBA8");
+    desc.format[3] = NGB_RGBA8;
+    desc.width = 3840;
+    desc.height = 2160;
+    expect(ngb_open_producer(&desc, &stream) == NGB_UNSUPPORTED && stream == 0, "four-plane 4K SCENE fits the native slot budget");
+    desc.height = 16;
     desc.width = 0;
     expect(ngb_open_producer(&desc, &stream) == NGB_BAD_ARGUMENT, "zero viewport");
     desc.width = 16;
@@ -66,6 +81,6 @@ extern "C" void abi_entry() {
         && ngb_ack_unread(0, 0, 1) == NGB_STALE && ngb_poll_device(0, &complete) == NGB_STALE
         && ngb_collect_gl(0, &complete) == NGB_STALE && ngb_stats(0, &stats) == NGB_STALE
         && ngb_retire(0) == NGB_STALE && ngb_close_gl(0) == NGB_STALE, "invalid stream is never dereferenced");
-    say("PASS ABI v1 sizes, offsets, QPC, validation, SRW contention and stale stream invariants\r\n");
+    say("PASS ABI v2, four-plane SCENE, fixed structure layouts, QPC, SRW contention and stale stream invariants\r\n");
     ExitProcess(0);
 }

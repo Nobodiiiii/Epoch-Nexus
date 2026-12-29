@@ -10,7 +10,7 @@ public final class DroppedItemPayload {
     public static final String PICKUP_DELAY = "PickupDelay";
     private static final String LEGACY = "1.7.10";
     private static final List<String> FIELDS = Arrays.asList("Health", "Age", "Lifespan", PICKUP_DELAY, "Owner", "Thrower");
-    private static final List<String> VERSIONS = Arrays.asList(LEGACY, "1.12.2", "1.16.5", "1.18.2", "1.20.1");
+    private static final List<String> VERSIONS = GameVersion.CODECS;
 
     private DroppedItemPayload() {}
 
@@ -57,8 +57,8 @@ public final class DroppedItemPayload {
         if (!tag.has(field)) return;
         boolean named = namedIdentity(source);
         if (named != namedIdentity(target)) throw new IOException("Dropped-item " + field + " has no verified target identity");
-        if ("Owner".equals(field) && ("1.20.1".equals(source) != "1.20.1".equals(target)))
-            throw new IOException("Dropped-item owner pickup expiry differs in 1.20.1");
+        if ("Owner".equals(field) && (GameVersion.persistentPickupOwner(source) != GameVersion.persistentPickupOwner(target)))
+            throw new IOException("Dropped-item owner pickup expiry differs between versions");
         if (named) {
             String raw = tag.raw(field);
             if (!raw.startsWith("\"") && !raw.startsWith("'")) throw new IOException("Invalid dropped-item name " + field);

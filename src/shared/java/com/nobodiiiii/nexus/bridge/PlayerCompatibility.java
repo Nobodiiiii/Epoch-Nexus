@@ -8,7 +8,7 @@ import java.util.function.Predicate;
 /** Explicit vanilla gameplay fields; identity, inventory and world coordinates are separate. */
 public final class PlayerCompatibility {
     public static boolean extension(String field) {
-        return field.indexOf(':')>=0 || field.equals("ForgeCaps") || field.equals("ForgeData") ||
+        return field.indexOf(':')>=0 || field.equals("ForgeCaps") || field.equals("ForgeData") || field.equals("NeoForgeData") ||
                 field.equals("PlayerPersisted") || field.equals("Persisted");
     }
     private PlayerCompatibility() {}

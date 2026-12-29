@@ -4,10 +4,10 @@ import com.mojang.blaze3d.platform.InputConstants;
 import com.nobodiiiii.nexus.bridge.ChunkSnapshot;
 import com.nobodiiiii.nexus.zone.ZoneBounds;
 import com.nobodiiiii.nexus.zone.ZoneCameraMath;
+import com.nobodiiiii.nexus.zone.ZoneCells;
 import com.nobodiiiii.nexus.zone.ZoneFrameWire;
 import com.nobodiiiii.nexus.zone.ZonePlayGate;
 import com.nobodiiiii.nexus.zone.ZoneScreenWire;
-import com.nobodiiiii.nexus.zone.ZoneSoundEvent;
 import com.nobodiiiii.nexus.runtime.ZoneHandoffControl;
 import com.nobodiiiii.nexus.runtime.ZoneInventoryLoan;
 import com.nobodiiiii.nexus.protocol.InputEdge;
@@ -16,13 +16,9 @@ import net.minecraft.client.KeyMapping;
 import net.minecraft.client.MouseHandler;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.player.LocalPlayer;
-import net.minecraft.client.resources.sounds.Sound;
-import net.minecraft.client.resources.sounds.SoundInstance;
 import net.minecraft.client.Camera;
 import net.minecraft.client.particle.Particle;
 import net.minecraft.client.particle.ParticleRenderType;
-import net.minecraft.client.sounds.SoundManager;
-import net.minecraft.client.sounds.WeighedSoundEvents;
 import com.mojang.blaze3d.vertex.VertexConsumer;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
@@ -30,7 +26,6 @@ import net.minecraft.core.SectionPos;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.MinecraftServer;
-import net.minecraft.util.valueproviders.ConstantFloat;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
@@ -52,6 +47,7 @@ import org.objectweb.asm.tree.MethodNode;
 import org.objectweb.asm.tree.VarInsnNode;
 import org.objectweb.asm.tree.analysis.Analyzer;
 import org.objectweb.asm.tree.analysis.BasicVerifier;
+import org.objectweb.asm.tree.analysis.SourceInterpreter;
 
 import org.openjdk.nashorn.api.scripting.NashornScriptEngineFactory;
 import java.io.IOException;
@@ -90,6 +86,7 @@ public final class ZoneTickGateTest {
     private static final String PLAYER_SAVE = "(L" + PLAYER + ";)V";
 
     public static void main(String[] args) throws Exception {
+        ZoneLocalSession.install(ModernSessionPlatform.INSTANCE);
         String mapping = Files.readString(Path.of(args[1]));
         check(mapping.contains("\tshouldTickBlocksAt " + DESCRIPTOR + " " + SRG), "Native tick predicate mapping changed");
         check(mapping.contains("\tsetBlockState " + MUTATION + " " + BLOCK_SRG), "Native block mutation mapping changed");
@@ -105,6 +102,8 @@ public final class ZoneTickGateTest {
         verifyTileFences(script, true);
         verifyEntity(script, false);
         verifyEntity(script, true);
+        verifyTerrainQueries(script, mapping);
+        ActorHookChecks.verify(script);
         verifyObserver(script, false);
         verifyObserver(script, true);
         verifyProjection(script, mapping, false);
@@ -113,10 +112,16 @@ public final class ZoneTickGateTest {
         verifyProjectionLifecycle(script, mapping, true);
         verifyTerrainDraw(script, mapping, false);
         verifyTerrainDraw(script, mapping, true);
+        for (int i = 2; i < args.length; i++) verifyBatchRenderer(script, Path.of(args[i]));
+        verifyLiquidMesh(script, mapping, false);
+        verifyLiquidMesh(script, mapping, true);
+        verifyModelMesh(script, mapping, false);
+        verifyModelMesh(script, mapping, true);
         verifySectionInputs();
         verifyParticleDraw(script, mapping, false);
         verifyParticleDraw(script, mapping, true);
         verifyParticleOrigins();
+        verifyRenderCells();
         verifyMirrorSignalReads(script, mapping, false);
         verifyMirrorSignalReads(script, mapping, true);
         verifyOverlay(script, mapping, false);
@@ -133,6 +138,7 @@ public final class ZoneTickGateTest {
         verifyLanGuard(script, true);
         verifyMechanicHooks(script, false);
         verifyMechanicHooks(script, true);
+        verifyNativeSchedules();
         verifyHandoffWake(script, mapping, false);
         verifyHandoffWake(script, mapping, true);
         verifyPause(script, mapping, false);
@@ -141,8 +147,14 @@ public final class ZoneTickGateTest {
         verifyPlayerText(script, true);
         verifyWindowInput(script, mapping, false);
         verifyWindowInput(script, mapping, true);
+        verifyFeedbackHooks(script, false);
+        verifyFeedbackHooks(script, true);
         verifyCrossInteractionHooks(script, false);
         verifyCrossInteractionHooks(script, true);
+        if (Boolean.getBoolean("nexus.audit.hooksOnly")) {
+            System.out.println("PASS native hook audit (development + SRG). Scenario replay belongs to Full.");
+            return;
+        }
         verifyHandoffQueue();
         verifyPhysicalRoute();
         NexusPanelTest.run();
@@ -157,14 +169,17 @@ public final class ZoneTickGateTest {
             && !ZoneTicketManager.ownsColumn(true, false, center, center), "Special may only simulate its overworld column");
         verifyFrameAbi();
         verifyBoundaryStructures();
+        verifyGrassOffsets();
         ProjectileFixturePlatform.registerEntityDependencies();
+        verifyFeedbackPolicy();
+        verifyActorBatchAdmission();
         verifyRemoteScreenInput();
         verifyCloseRecovery();
         verifyLocalClock();
         ZoneMovementHandoffTest.run();
+        SingleBlockPlacementTest.run();
         verifyMechanicBoundary();
         verifyLightBoundary();
-        verifyNativeSound();
         ZoneBoxEnvironmentTest.run();
         ZoneTakeoverRecoveryTest.main(new String[0]);
         System.out.println("PASS 区块 tick、镜像写入围栏的开发映射、生产映射、字节码栈和双域列归属");
@@ -180,7 +195,7 @@ public final class ZoneTickGateTest {
         check(hookCount(tick, gate, "serverPaused") == 1 && hookCount(tick, gate, "tickPaused") == 1
             && hookCount(tick, owner, production ? "m_174968_" : "tickPaused") == 1,
             "The paused server must retain vanilla keepalive and run the control pump exactly once");
-        var client = nativeMethod("com/nobodiiiii/nexus/Nexus", null, "clientTick", "(Lnet/minecraftforge/event/TickEvent$ClientTickEvent;)V");
+        var client = nativeMethod("com/nobodiiiii/nexus/Nexus", null, "clientTick", "(Z)V");
         check(hookCount(client, "net/minecraft/client/Minecraft", "setScreen") == 0,
             "A pending command must not dismiss the user's pause menu");
         var paused = nativeMethod(gate, null, "tickPaused", "(L" + owner + ";)V");
@@ -244,7 +259,28 @@ public final class ZoneTickGateTest {
         check(cache.instructions.getFirst().getNext() instanceof MethodInsnNode guard && guard.name.equals("canSaveProjectionChunk")
             && cache.instructions.getFirst().getNext().getNext().getNext().getNext().getOpcode() == Opcodes.IRETURN,
             "Projection drain exits the native cache write before serialization");
-        if (mapping.contains("\tdoWorldLoad ")) {
+        boolean async = mapping.contains("\tdoWorldLoad ");
+        String chunkMap = "net/minecraft/server/level/ChunkMap";
+        var read = transform(script,production,chunkMap,"load_authority_before_generation",
+            async ? "scheduleChunkLoad" : "lambda$scheduleChunkLoad$16",
+            async ? "m_140417_" : "m_203107_", "(Lnet/minecraft/world/level/ChunkPos;)"
+                + (async ? "Ljava/util/concurrent/CompletableFuture;" : "Lcom/mojang/datafixers/util/Either;"),
+            "readChunk",async ? "m_214963_" : "m_140427_");
+        int calls = 0;
+        for (var op : read.instructions) {
+            if (!(op instanceof MethodInsnNode call) || !call.owner.equals("com/nobodiiiii/nexus/StreamingWorld")
+                || !call.name.equals(async ? "loading" : "loadingSync")) continue;
+            nativeMethod(call.owner,null,call.name,call.desc);
+            if (async) {
+                check(call.getPrevious() instanceof org.objectweb.asm.tree.FieldInsnNode queue
+                    && queue.owner.equals(chunkMap) && queue.desc.equals("Lnet/minecraft/util/thread/BlockableEventLoop;")
+                    && (queue.name.equals("mainThreadExecutor") || queue.name.equals("f_140135_"))
+                    && call.desc.contains("Ljava/util/concurrent/Executor;)"), "Chunk admission must share the native decode queue");
+            }
+            calls++;
+        }
+        check(calls==1,"One admission per native chunk load");
+        if (async) {
             String storage = "Lnet/minecraft/world/level/storage/LevelStorageSource$LevelStorageAccess;";
             var access = transform(script, production, "net/minecraft/client/gui/screens/worldselection/WorldOpenFlows",
                 "track_projection_storage", "createWorldAccess", "m_233155_", "(Ljava/lang/String;)" + storage);
@@ -256,6 +292,13 @@ public final class ZoneTickGateTest {
                     + "Lnet/minecraft/server/packs/repository/PackRepository;Lnet/minecraft/server/WorldStem;Z)V");
             check(load.instructions.getFirst().getNext().getNext() instanceof MethodInsnNode start && start.name.equals("start"),
                 "Canceled asynchronous callback is fenced before Minecraft starts the server");
+        } else {
+            var select = transform(script,production,"net/minecraft/client/Minecraft","check_native_world_selection",
+                "loadLevel","m_91200_","(Ljava/lang/String;)V");
+            check(select.instructions.getFirst().getNext() instanceof MethodInsnNode guardCall
+                && guardCall.owner.equals("com/nobodiiiii/nexus/ZoneNativeStorage") && guardCall.name.equals("select")
+                && guardCall.getNext().getNext().getOpcode()==Opcodes.RETURN,
+                "Invalid save must return before integrated server creation");
         }
     }
 
@@ -338,7 +381,13 @@ public final class ZoneTickGateTest {
             && shutdown.owner.equals(presenter) && shutdown.name.equals("shutdown")
             && shutdown.desc.equals("(Lnet/minecraft/client/Minecraft;)V") && hookCount(close, presenter, "shutdown") == 1,
             "Stop event posts and release shared contexts before native client teardown");
-        if (production) System.out.println("PASS one dev/SRG runTick hook each for native render, final blit and wakeable pacing");
+        check(mapping.contains("\tupdateSource (Lnet/minecraft/client/Camera;)V m_120361_"),
+            "SoundManager.updateSource mapping changed");
+        var listener = transform(script, production, minecraft, "sync_zone_listener", "runTick", "m_91383_", "(Z)V",
+            "updateSource", "m_120361_");
+        check(hookCount(listener, "com/nobodiiiii/nexus/ClientAudio", "listenerCamera") == 1,
+            "Single per-frame listener hook must precede SoundManager.updateSource");
+        if (production) System.out.println("PASS one dev/SRG runTick hook each for native render, final blit, listener and wakeable pacing");
     }
 
     private static void verifyHandoffQueue() throws InterruptedException {
@@ -442,11 +491,7 @@ public final class ZoneTickGateTest {
                 closeRecovery(root, use, activeSpecial, returnedFirst, GLFW_KEY_R, 2);
             }
         } finally {
-            List<Path> paths;
-            try (var files = Files.walk(root)) {
-                paths = files.sorted(java.util.Comparator.reverseOrder()).toList();
-            }
-            for (var path : paths) Files.delete(path);
+            com.nobodiiiii.nexus.bridge.TestFiles.deleteTree(root);
         }
         System.out.println("PASS 双路原版右键、远槽位取物、ESC/E/改键关闭、乱序回执、原版视角与四 tick 冷却");
     }
@@ -580,6 +625,83 @@ public final class ZoneTickGateTest {
             "A new physical relative increment is applied exactly once with vanilla turn scaling");
     }
 
+    private static void verifyActorBatchAdmission() {
+        var first = new net.minecraft.resources.ResourceLocation("epoch_nexus", "first.png");
+        var second = new net.minecraft.resources.ResourceLocation("epoch_nexus", "second.png");
+        var solid = net.minecraft.client.renderer.RenderType.entitySolid(first);
+        var cutout = net.minecraft.client.renderer.RenderType.entityCutoutNoCull(second);
+        var translucent = net.minecraft.client.renderer.RenderType.entityTranslucent(first);
+        var otherSheet = net.minecraft.client.renderer.RenderType.entityTranslucent(second);
+        var outline = net.minecraft.client.renderer.RenderType.lines();
+        var fallback = new com.mojang.blaze3d.vertex.BufferBuilder(256);
+        try (var owned = new ZoneOwnedActors()) {
+            var source = owned.source(t -> fallback);
+            check(source.getBuffer(solid) == fallback && source.getBuffer(cutout) == fallback && source.getBuffer(outline) == fallback,
+                "Opaque, cutout and line draws must retain their native buffers");
+            var a = (com.mojang.blaze3d.vertex.BufferBuilder)source.getBuffer(translucent);
+            var b = (com.mojang.blaze3d.vertex.BufferBuilder)source.getBuffer(otherSheet);
+            check(a != b && a.building() && b.building() && source.getBuffer(translucent) == a && owned.pending() == 2,
+                "Switching two texture keys must never flush an offscreen batch early");
+            owned.discard();
+            check(owned.pending() == 0, "An aborted camera must release the whole actor batch");
+        }
+        System.out.println("PASS actual Forge actor render states and deferred texture batches");
+    }
+
+    private static void verifyFeedbackHooks(String script, boolean production) throws Exception {
+        String broadcast = "(Lnet/minecraft/world/entity/player/Player;DDDDLnet/minecraft/resources/ResourceKey;Lnet/minecraft/network/protocol/Packet;)V";
+        var recipients = transform(script, production, "net/minecraft/server/players/PlayerList",
+            "zone_feedback_recipients", "broadcast", "m_11241_", broadcast);
+        var cracks = transform(script, production, LEVEL, "zone_feedback_cracks", "destroyBlockProgress",
+            "m_6801_", "(ILnet/minecraft/core/BlockPos;I)V");
+        var mining = transform(script, production, PLAYER, "zone_feedback_mining_tick", "tick", "m_8119_", "()V");
+        for (var method : List.of(recipients, cracks, mining)) {
+            new Analyzer<>(new BasicVerifier()).analyze(LEVEL, method);
+            var calls = java.util.Arrays.stream(method.instructions.toArray())
+                .filter(i -> i instanceof MethodInsnNode call && call.owner.equals("com/nobodiiiii/nexus/ZoneCrossInteraction")).count();
+            check(calls == 1, "Only one observer feedback hook in each native broadcast");
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void verifyFeedbackPolicy() throws Exception {
+        var player = NativeProjectileTest.allocate(ServerPlayer.class);
+        var other = NativeProjectileTest.allocate(ServerPlayer.class);
+        player.setId(42);
+        var pos = new BlockPos(15, 64, 0);
+        var effect = new net.minecraft.network.protocol.game.ClientboundLevelEventPacket(2001, pos, 1, false);
+        var sound = NativeProjectileTest.allocate(net.minecraft.network.protocol.game.ClientboundSoundPacket.class);
+        var unrelated = new net.minecraft.network.protocol.game.ClientboundSetCarriedItemPacket(0);
+        check(ZoneCrossInteraction.feedbackExclusion(player, effect) == player
+            && ZoneCrossInteraction.feedbackExclusion(player, sound) == player, "Ordinary actor remains excluded");
+        check(ZoneCrossInteraction.excludesCrackRecipient(42, 42, null, pos), "Ordinary actor predicts cracks");
+        var field = ZoneCrossInteraction.class.getDeclaredField("action");
+        field.setAccessible(true);
+        var context = (ThreadLocal<Object>)field.get(null);
+        var type = Class.forName(ZoneCrossInteraction.class.getName() + "$Target");
+        var proxy = NativeProjectileTest.allocate(type);
+        var actor = type.getDeclaredField("player");
+        actor.setAccessible(true);
+        actor.set(proxy, player);
+        var hit = type.getDeclaredField("hit");
+        hit.setAccessible(true);
+        hit.set(proxy, new net.minecraft.world.phys.BlockHitResult(Vec3.atCenterOf(pos), Direction.UP, pos, false));
+        context.set(proxy);
+        try {
+            check(ZoneCrossInteraction.feedbackExclusion(player, effect) == null
+                && ZoneCrossInteraction.feedbackExclusion(player, sound) == null
+                && ZoneCrossInteraction.feedbackExclusion(null, sound) == null
+                && ZoneCrossInteraction.feedbackExclusion(player, unrelated) == player
+                && ZoneCrossInteraction.feedbackExclusion(other, effect) == other, "Readmit only native feedback for the proxy actor");
+            check(!ZoneCrossInteraction.excludesCrackRecipient(42, 42, null, pos)
+                && ZoneCrossInteraction.excludesCrackRecipient(42, 42, null, pos.above())
+                && !ZoneCrossInteraction.excludesCrackRecipient(43, 42, null, pos),
+                "Only the matching proxy crack bypasses actor exclusion");
+        } finally { context.remove(); }
+        check(ZoneCrossInteraction.feedbackExclusion(player, effect) == player, "No scope leak after proxy action");
+        System.out.println("PASS native feedback preserves vanilla exclusions except for the scoped proxy recipient");
+    }
+
     private static void verifyCrossInteractionHooks(String script, boolean production) throws Exception {
         String[][] anchors = {
             {"net/minecraft/client/Minecraft", "cross_zone_use", "startUseItem", "m_91277_", "()V", "click"},
@@ -656,8 +778,8 @@ public final class ZoneTickGateTest {
         var inherited = new ZoneWindowHandoff.Held(33, List.of(0x11, 0, 0, 0, 0, 0x11d, 0));
         var window = new com.nobodiiiii.nexus.gpu.NativeGpuBridge.WindowInfo(2, 3, 5, -10, -20, 100, 120);
         var grant = new ZoneWindowHandoff.Grant(8, 6, 1, inherited);
-        var status = new ZoneWindowHandoff.Status(window, null, true, 7, 8, 6, grant,
-            new BorderlessWindow.Restore(-1580, 20, 1220, 890, true));
+        var status = new ZoneWindowHandoff.Status(window, null, true, 7, 8, 6, grant, null,
+            new ZoneWindowHandoff.Restore(-1580, 20, 1220, 890, true), new ZoneWindowHandoff.ViewOptions(97, false, 0.0));
         var roundTrip = ZoneWindowHandoff.Status.read(new com.google.gson.Gson().toJsonTree(status).getAsJsonObject());
         check(roundTrip.equals(status), "Handoff retains held movement and the pre-fullscreen window bounds");
         var geometry = new ZoneFrameWire.UiGeometry(110, 140, 110, 140, 110, 140, 110, 140, 110, 140, 1, 1, 1, 110, 140);
@@ -666,6 +788,39 @@ public final class ZoneTickGateTest {
         check(roundTrip.ready(config) && roundTrip.granted(config), "Only a matching ready viewport and epoch can activate");
         var next = new ZoneFrameSync.Config(config.layout(), config.bounds(), 9, 0, geometry, 1, 0);
         check(!roundTrip.ready(next) && !roundTrip.granted(next), "Stale grants cannot raise the new authority");
+        var rear = new com.nobodiiiii.nexus.gpu.NativeGpuBridge.WindowInfo(3, 4, 1, -10, -20, 100, 120);
+        var retry = new ZoneWindowHandoff.Retry(1, 1, 1);
+        var blocked = new ZoneWindowHandoff.Status(rear, geometry, false, 6, 8, 6, null, retry, null, null);
+        var restored = ZoneWindowHandoff.Status.read(new com.google.gson.Gson().toJsonTree(blocked).getAsJsonObject());
+        check(restored.equals(blocked) && ZoneWindowHandoff.mayAssist(window, restored, config, grant, 0)
+            && !ZoneWindowHandoff.Status.focused(restored, config), "A failed raise can request a retry, never settle it");
+        var later = new ZoneWindowHandoff.Grant(8, 6, 2, inherited);
+        check(ZoneWindowHandoff.mayAssist(window, restored, config, later, 0)
+            && !ZoneWindowHandoff.mayAssist(window, restored, config, later, 1)
+            && !ZoneWindowHandoff.mayAssist(window, restored, config, null, 0)
+            && !ZoneWindowHandoff.mayAssist(window, restored, next, grant, 0),
+            "An in-flight refresh must not starve the peer or replay a consumed request");
+        var moved = new com.nobodiiiii.nexus.gpu.NativeGpuBridge.WindowInfo(2, 3, 5, 0, 0, 110, 140);
+        check(!ZoneWindowHandoff.mayAssist(moved, blocked, config, grant, 0)
+            && !ZoneWindowHandoff.mayAssist(rear, blocked, config, grant, 0),
+            "A moved or unfocused window cannot pass foreground");
+        for (var denied : List.of(
+                new ZoneWindowHandoff.Status(rear, geometry, false, -1, 8, 6, null, retry, null, null),
+                new ZoneWindowHandoff.Status(rear, geometry, false, 6, -1, -1, null, retry, null, null),
+                new ZoneWindowHandoff.Status(rear, geometry, false, 6, 8, 5, null, retry, null, null),
+                new ZoneWindowHandoff.Status(rear, geometry, false, 6, 8, 6, null, null, null, null),
+                new ZoneWindowHandoff.Status(rear, geometry, false, 6, 8, 6, null, new ZoneWindowHandoff.Retry(2,1,1), null, null),
+                new ZoneWindowHandoff.Status(rear, geometry, false, 6, 8, 6, null, new ZoneWindowHandoff.Retry(1,1,2), null, null),
+                new ZoneWindowHandoff.Status(rear, geometry, false, 6, 8, 6, null, new ZoneWindowHandoff.Retry(1,0,1), null, null)))
+            check(!ZoneWindowHandoff.mayAssist(window, denied, config, grant, 0),
+                "Cold, incomplete, stale, changed or unrequested handoff was assisted");
+        var waiting = new ZoneWindowHandoff.Status(rear, geometry, false, 6, -1, -1, null, null, null, null);
+        check("arrival_camera".equals(ZoneWindowHandoff.waitingFor(roundTrip, waiting, config, false))
+            && "landing_frame".equals(ZoneWindowHandoff.waitingFor(roundTrip, waiting, config, true))
+            && "raise_retry".equals(ZoneWindowHandoff.waitingFor(roundTrip, blocked, config, true))
+            && "layout".equals(ZoneWindowHandoff.waitingFor(roundTrip, blocked, null, false)),
+            "Timeout diagnosis lost the distinction between missing camera, frame, grant or generation");
+        System.out.println("PASS warm foreground retry after a missed grant, no cold or stale assistance");
         check(ZoneInputRouter.character(0, '界', 0), "Native text continues through the native input handler");
         System.out.println("PASS 两态输入、原生文本、改键与持键掩码、窗口交接代次围栏");
     }
@@ -684,41 +839,6 @@ public final class ZoneTickGateTest {
             ZoneObserverSession.refreshPreparedMotion(warm, projected, sealed);
             throw new AssertionError("Changed persistent state should require a fresh projection");
         } catch (IOException expected) {}
-    }
-
-    private static void verifyNativeSound() throws ReflectiveOperationException {
-        var wire = new ZoneSoundEvent(UUID.randomUUID(), "minecraft:block.water.ambient", ZoneSoundEvent.Category.BLOCKS,
-            2, -0.25, 64, 8, 0.75f, 1.25f, true);
-        SoundInstance playback = ZoneNativeSound.playback(wire);
-        check(playback.getLocation().toString().equals(wire.event) && playback.getSource().name().equals(wire.category.name())
-            && playback.getX() == wire.x && playback.getY() == wire.y && playback.getZ() == wire.z
-            && !playback.isRelative() && !playback.isLooping() && playback.getAttenuation() == SoundInstance.Attenuation.LINEAR,
-            "Companion sound must remain a spatial native one-shot at the authoritative origin");
-
-        // SoundEngine posts PlaySoundEvent while the native instance still has no resolved sample.
-        SoundManager manager = NativeProjectileTest.allocate(SoundManager.class);
-        var registry = SoundManager.class.getDeclaredField("registry");
-        registry.setAccessible(true);
-        registry.set(manager, Map.of());
-        check(playback.getSound() == null && ClientAudio.relaySnapshot(manager, playback, 2) == null,
-            "An unresolved water sound with no registered event must be skipped");
-
-        var events = new WeighedSoundEvents(playback.getLocation(), null);
-        registry.set(manager, Map.of(playback.getLocation(), events));
-        check(ClientAudio.relaySnapshot(manager, ZoneNativeSound.playback(wire), 2) == null,
-            "A registered sound event with no available sample must be skipped");
-
-        // Forge 1.18.2 takes primitive gains, while 1.20.1 takes sampled gains.
-        var constructor = Sound.class.getConstructors()[0];
-        Object gain = constructor.getParameterTypes()[1] == float.class ? 1.0f : ConstantFloat.of(1);
-        Sound sample = (Sound) constructor.newInstance("minecraft:liquid/water", gain, gain, 1, Sound.Type.FILE, false, false, 16);
-        events.addSound(sample);
-        SoundInstance freshPlayback = ZoneNativeSound.playback(wire);
-        check(freshPlayback.getSound() == null, "The fixture must enter through the unresolved Forge event path");
-        ZoneSoundEvent relay = ClientAudio.relaySnapshot(manager, freshPlayback, 2);
-        check(freshPlayback.getSound() == sample && relay != null && relay.playerEpoch == wire.playerEpoch
-            && relay.volume == wire.volume && relay.pitch == wire.pitch && relay.event.equals(wire.event),
-            "The observer must resolve a native water sample before relaying its gain and pitch");
     }
 
     @SuppressWarnings("unchecked")
@@ -835,23 +955,31 @@ public final class ZoneTickGateTest {
         check(ZoneStructureFence.rejectShape(writable, seam, left)
             && !ZoneStructureFence.rejectShape(writable, seam, single)
             && !ZoneStructureFence.rejectShape(writable, seam.west(), left), "Cross-scope double chest must be rejected without blocking local chests");
-        check(ZoneStructureFence.touchesMirror(writable, Direction.EAST, List.of(seam), List.of())
-            && ZoneStructureFence.touchesMirror(writable, Direction.WEST, List.of(seam.east()), List.of())
-            && ZoneStructureFence.touchesMirror(writable, Direction.UP, List.of(seam.west()), List.of(seam.east()))
-            && !ZoneStructureFence.touchesMirror(writable, Direction.WEST, List.of(seam), List.of()),
+        check(ZoneStructureFence.rejectsMove(writable, Direction.EAST, List.of(seam), List.of())
+            && ZoneStructureFence.rejectsMove(writable, Direction.WEST, List.of(seam.east()), List.of())
+            && ZoneStructureFence.rejectsMove(writable, Direction.UP, List.of(seam.west()), List.of(seam.east()))
+            && !ZoneStructureFence.rejectsMove(writable, Direction.WEST, List.of(seam), List.of()),
             "Extend, retract and broken cells must all remain within one scope");
     }
 
-    private static void verifyFrameAbi() {
+    private static void verifyFrameAbi() throws IOException {
         var packet = new ZoneCameraMath.CameraFramePacket(3, new ZoneCameraMath.Vec3(0, 64, 0), 90, 5, 0, 70, 0.1f, 512,
             1280, 720, 0.25f, 7, 4, 8, new ZoneBounds(-1, 0, 0, 1, -64, 320));
         var stamp = new com.nobodiiiii.nexus.zone.ZoneFrameWire.Stamp(packet);
         check(stamp.cameraSampleId() == 3 && stamp.resourceEpoch() == 4 && stamp.borderRevision() == 8
             && stamp.playerEpoch() == 7 && stamp.width() == 1280 && stamp.height() == 720, "Shared frame stamp mismatch");
-        check(new com.nobodiiiii.nexus.zone.ZoneFrameWire.Area(0, 0, 4, 4).bytes(3) == 192, "Scissor frame budget mismatch");
+        String root = "com/nobodiiiii/nexus/";
+        String lane = root + "gpu/ZoneGpuFrames$Lane";
+        var submit = nativeMethod(root + "ZoneFramePresenter", null, "submit", "(L" + lane + ";L" + root
+            + "zone/ZoneFrameWire$Stamp;L" + root + "zone/ZoneFrameWire$Area;L" + root + "protocol/FrameLayout$ColorSpace;[I)Z");
+        check(hookCount(submit, lane, "payloadBytes") == 1
+            && hookCount(submit, root + "zone/ZoneFrameWire$Area", "bytes") == 0,
+            "The presenter must account for packed lane bytes, not the source framebuffer count");
     }
 
     private static void verifyProjection(String script, String mapping, boolean production) throws Exception {
+        check(mapping.contains("\tfov f_109066_") && mapping.contains("\toldFov f_109067_"),
+            "Native dynamic view interpolation field mappings changed");
         String renderer = "net/minecraft/client/renderer/GameRenderer";
         String world = "(FJLcom/mojang/blaze3d/vertex/PoseStack;)V";
         boolean joml = mapping.contains("\tresetProjectionMatrix (Lorg/joml/Matrix4f;)V m_252879_");
@@ -924,7 +1052,12 @@ public final class ZoneTickGateTest {
         String levelRenderer = "net/minecraft/client/renderer/LevelRenderer";
         var world = transform(script, production, levelRenderer, "capture_zone_world", "renderLevel", "m_109599_", level,
             "renderClouds", clouds, "renderSnowAndRain", "m_109703_", "setupRender", "m_194338_",
-            "isChunkCompiled", "m_202430_", "render", "m_112267_");
+            "isChunkCompiled", "m_202430_", "render", "m_112267_", "renderChunkLayer", "m_172993_");
+        String tileRenderer = "net/minecraft/client/renderer/blockentity/BlockEntityRenderDispatcher";
+        var tiles = transform(script, production, tileRenderer, "scope_zone_block_entities", "render", "m_112267_",
+            "(Lnet/minecraft/world/level/block/entity/BlockEntity;FLcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/MultiBufferSource;)V");
+        check(renderHook(tiles.instructions.getFirst().getNext(), "drawBlockActor"),
+            "Native block entity batches must pass the same ownership gate as the vanilla loops");
         var actors = transform(script, production, levelRenderer, "scope_zone_entities", "renderEntity", "m_109517_",
             "(Lnet/minecraft/world/entity/Entity;DDDFLcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/MultiBufferSource;)V");
         check(renderHook(actors.instructions.getFirst().getNext(), "drawActor"), "Native entities must use the same scope as terrain");
@@ -942,9 +1075,19 @@ public final class ZoneTickGateTest {
             axes++;
         }
         check(axes == 3, "All native grid coordinates must follow the render camera");
-        int entityPasses = 0, effects = 0, visibility = 0, actorSections = 0, blockActors = 0;
-        boolean compiled = false;
+        int entityPasses = 0, effects = 0, visibility = 0, actorSections = 0, blockActors = 0, layers = 0, opened = 0;
+        boolean compiled = false, inActors = false, actorsDone = false;
         for (var instruction : world.instructions) {
+            if (renderHook(instruction, "beginActors")) {
+                check(!inActors && !actorsDone && layers == 3 && entityPasses == 0, "Capture terrain after the last cutout layer");
+                inActors = true;
+            }
+            if (renderHook(instruction, "endActors")) {
+                check(inActors && entityPasses == 1 && blockActors == 2 && layers == 3,
+                    "All native entity and block entity draws precede the actor snapshot");
+                inActors = false;
+                actorsDone = true;
+            }
             check(!(instruction instanceof org.objectweb.asm.tree.VarInsnNode store && store.var == 2
                 && store.getOpcode() == Opcodes.FSTORE), "Peer phase overwrote the native level partial tick");
             if (instruction instanceof MethodInsnNode call && call.desc.startsWith("(Lnet/minecraft/world/entity/Entity;DDDF")) {
@@ -962,14 +1105,22 @@ public final class ZoneTickGateTest {
                 visibility++;
             }
             if (renderHook(instruction, "actorSectionVisible")) actorSections++;
-            if (renderHook(instruction, "drawBlockActor")) blockActors++;
+            if (instruction instanceof MethodInsnNode tile && tile.owner.equals(tileRenderer)
+                && (tile.name.equals("render") || tile.name.equals("m_112267_"))) blockActors++;
+            if (renderHook(instruction, "beforeLayer")) {
+                check(instruction.getPrevious().getOpcode() == Opcodes.DUP && opened == layers,
+                    "Terrain capture must not consume the original layer argument");
+                opened++;
+            }
             if (instruction instanceof MethodInsnNode call && call.desc.equals("(Lnet/minecraft/client/Camera;)V")
                 && (call.name.equals("compileChunks") || call.name.equals("m_194370_"))) {
                 check(visibility == 1, "Retained sections must be in the native compile queue");
                 compiled = true;
             }
-            if (instruction instanceof MethodInsnNode call && (call.name.equals("renderChunkLayer") || call.name.equals("m_172993_")))
-                check(compiled, "Native draw must follow compilation and uploads");
+            if (instruction instanceof MethodInsnNode call && (call.name.equals("renderChunkLayer") || call.name.equals("m_172993_"))) {
+                check(compiled && opened == ++layers && renderHook(call.getNext(), "afterLayer"),
+                    "Even a completely overwritten terrain method must stay bracketed at the caller");
+            }
             if (instruction instanceof MethodInsnNode call && (call.name.equals(production ? clouds : "renderClouds")
                 || call.name.equals(production ? "m_109703_" : "renderSnowAndRain"))) {
                 check(renderHook(instruction.getPrevious(), "beforeBackgroundEffects")
@@ -986,7 +1137,7 @@ public final class ZoneTickGateTest {
                     "Native world finish must restore clipping and give the local border the original world pose and camera");
             }
         }
-        check(entityPasses == 1 && effects == 4 && visibility == 1 && compiled && actorSections == 1 && blockActors == 2,
+        check(actorsDone && entityPasses == 1 && effects == 4 && visibility == 1 && compiled && actorSections == 1 && blockActors == 2 && layers == 7,
             "Native entity interpolation, resident actors, both tile passes, retained sections and weather must be connected");
     }
 
@@ -1020,7 +1171,7 @@ public final class ZoneTickGateTest {
             && java.util.Arrays.stream(loaded.instructions.toArray()).noneMatch(n -> n instanceof MethodInsnNode call
                 && (call.name.equals("execute") || call.owner.equals(LEVEL) || call.owner.equals("com/nobodiiiii/nexus/box/BlockBoxProxySync"))),
             "ChunkEvent.Load must never synchronously re-enter the level or rewrite a saved proxy");
-        var tick = nativeMethod(store + "$Session", null, "tick", "()V");
+        var tick = nativeMethod(store + "$Session", null, "tick", "(Lcom/nobodiiiii/nexus/runtime/ZoneBoxLink;)V");
         check(hookCount(tick, store + "$LoadedColumns", "drain") == 1, "Only the server tick reconciles loaded columns");
     }
 
@@ -1039,6 +1190,26 @@ public final class ZoneTickGateTest {
         new Analyzer<>(new BasicVerifier()).analyze("net/minecraft/client/server/IntegratedServer", method);
     }
 
+    private static void verifyNativeSchedules() {
+        var queue = new net.minecraft.world.ticks.LevelChunkTicks<String>();
+        var due = new net.minecraft.world.ticks.ScheduledTick<>("held",new BlockPos(1,64,2),6L,net.minecraft.world.ticks.TickPriority.HIGH,14);
+        var other = new net.minecraft.world.ticks.ScheduledTick<>("other",new BlockPos(4,64,2),6L,16);
+        var future = new net.minecraft.world.ticks.ScheduledTick<>("later",new BlockPos(2,64,2),8L,17);
+        queue.schedule(due);
+        queue.schedule(other);
+        queue.schedule(future);
+        var manifest = new com.nobodiiiii.nexus.box.BlockBoxManifest(UUID.randomUUID(),
+            ZoneBounds.blockBox(1,64,1,2,64,2),"a","b",Nexus.VERSION,
+            com.nobodiiiii.nexus.box.BlockBoxManifest.State.CREATING,1,1);
+        var held = new java.util.ArrayList<NativeTickFence.Held<String>>();
+        NativeTickFence.hold(queue,6,manifest,held);
+        check(held.size() == 1 && held.get(0).tick() == due && queue.poll() == other && queue.peek() == future,
+            "only due work inside the fenced positions waits");
+        held.get(0).restore();
+        check(queue.poll() == due && queue.poll() == future && queue.count() == 0,"native scheduled work keeps its object and priority");
+        System.out.println("PASS native scheduler, same-column neighbours, identity, priority and due ordering");
+    }
+
     private static void verifyMechanicHooks(String script, boolean production) throws Exception {
         var engine = new NashornScriptEngineFactory().getScriptEngine(name -> name.startsWith("org.objectweb.asm."));
         engine.eval(script.replace("var ASMAPI = Java.type('net.minecraftforge.coremod.api.ASMAPI');",
@@ -1047,6 +1218,19 @@ public final class ZoneTickGateTest {
             "fluid", "material/FlowingFluid", "blast", "Explosion", "wire", "block/RedStoneWireBlock",
             "piston", "block/piston/PistonStructureResolver", "chest", "block/ChestBlock");
         String srg = production ? System.getProperty("nexus.audit.nativeSrg") : null;
+        var server = new ClassNode();
+        String levelPath = "net/minecraft/server/level/ServerLevel.class";
+        try (var archive = srg == null ? null : new ZipFile(srg);
+             var input = archive == null ? ZoneTickGateTest.class.getClassLoader().getResourceAsStream(levelPath)
+                 : archive.getInputStream(archive.getEntry(levelPath))) {
+            new ClassReader(input).accept(server,0);
+        }
+        engine.put("server",server);
+        engine.eval("initializeCoreMod().hold_native_scheduled_ticks.transformer(server)");
+        int gates = 0;
+        for (var method : server.methods) for (var insn : method.instructions)
+            if (insn instanceof MethodInsnNode call && call.owner.endsWith("/NativeTickFence")) gates++;
+        check(gates == 2,"native block/fluid tick fences " + gates);
         for (var mechanic : classes.entrySet()) {
             String resource = "net/minecraft/world/level/" + mechanic.getValue() + ".class";
             ClassNode type = new ClassNode();
@@ -1108,6 +1292,113 @@ public final class ZoneTickGateTest {
         return instruction instanceof MethodInsnNode call && call.owner.equals("com/nobodiiiii/nexus/ZoneRenderCapture") && call.name.equals(name);
     }
 
+    private static void verifyGrassOffsets() {
+        var state = Blocks.GRASS.defaultBlockState();
+        var out = new com.mojang.blaze3d.vertex.BufferBuilder(256);
+        var bounds = ZoneBounds.blockBox(0,63,-32,0,63,31);
+        out.begin(com.mojang.blaze3d.vertex.VertexFormat.Mode.QUADS,com.mojang.blaze3d.vertex.DefaultVertexFormat.BLOCK);
+        ZoneModelGeometry.configure(bounds,true,(x,y,z) -> {});
+        int crossing = 0;
+        try {
+            for (int z=-32; z<32; z++) {
+                var pos = new BlockPos(0,63,z);
+                var offset = state.getOffset(net.minecraft.world.level.EmptyBlockGetter.INSTANCE,pos);
+                float x0 = .05f + (float)offset.x, x1 = .95f + (float)offset.x;
+                float y = 15f + (float)offset.y;
+                float front = (z & 15) + .05f + (float)offset.z;
+                if (x0 < 0 || x1 > 1 || y < 15 || z == -32 && front < 0 || z == 31 && front+.9f > 16) crossing++;
+                var layout = ZoneModelGeometry.watch(0,63,z);
+                int from = ZoneModelCapture.start(out);
+                for (int i=0; i<4; i++) {
+                    boolean high = i==1 || i==2;
+                    out.vertex(high ? x1 : x0, i>=2 ? y+1 : y, high ? front+.9f : front,1,1,1,1,0,0,0,0,0,1,0);
+                }
+                ZoneModelCapture.end(layout,0,63,z,state,out,from,net.minecraft.client.renderer.RenderType.cutout(),false);
+            }
+            var models = ZoneModelGeometry.snapshot(bounds,true,(x,y,z,s) -> s==state);
+            check(crossing>32 && models.length==crossing,"Native grass offsets " + models.length + " / " + crossing);
+            System.out.println("PASS native grass offsets at 64 positions including buffer growth, crossing="+crossing);
+        } finally {
+            ZoneModelGeometry.reset();
+            out.end();
+        }
+    }
+
+    private static void verifyModelMesh(String script, String mapping, boolean production) throws Exception {
+        boolean modern = mapping.contains(" m_234369_");
+        String renderer = "net/minecraft/client/renderer/";
+        String dispatcher = renderer + "chunk/ChunkRenderDispatcher";
+        String owner = dispatcher + "$RenderChunk$RebuildTask";
+        String descriptor = "(FFF" + (modern ? "" : "L" + dispatcher + "$CompiledChunk;")
+            + "L" + renderer + "ChunkBufferBuilderPack;)" + (modern ? "L" + owner + "$CompileResults;" : "Ljava/util/Set;");
+        String srg = modern ? "m_234467_" : "m_112865_";
+        check(mapping.contains("\tcompile " + descriptor + " " + srg), "Native chunk compiler signature");
+        var method = transform(script, production, owner, "zone_block_geometry", "compile", srg, descriptor,
+            "renderLiquid", modern ? "m_234363_" : "m_203143_");
+        var pending = new java.util.HashSet<>(List.of("emitBlock","emitFluid"));
+        for (var op : method.instructions) {
+            if (op instanceof MethodInsnNode call && call.owner.equals("com/nobodiiiii/nexus/ZoneTerrainDraw")) {
+                check(pending.remove(call.name) && call.getOpcode() == Opcodes.INVOKESTATIC, "Exactly one native range per draw");
+                check(nativeMethod(call.owner,null,call.name,call.desc) != null, "No binding for " + call.name);
+            }
+        }
+        check(pending.isEmpty(), "Missing native model ranges " + pending);
+        System.out.println("PASS native source positions and mesh ranges, SRG=" + production);
+    }
+
+    private static void verifyLiquidMesh(String script, String mapping, boolean production) throws Exception {
+        String view = "Lnet/minecraft/world/level/BlockAndTintGetter;", pos = "Lnet/minecraft/core/BlockPos;";
+        boolean modern = mapping.contains(" m_234369_");
+        String srg = modern ? "m_234369_" : "m_203173_";
+        String descriptor = "(" + view + pos + "Lcom/mojang/blaze3d/vertex/VertexConsumer;"
+            + "Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/material/FluidState;)"
+            + (modern ? "V" : "Z");
+        check(mapping.contains("\ttesselate " + descriptor + " " + srg), "Liquid tessellation mapping");
+        var method = transform(script, production, "net/minecraft/client/renderer/block/LiquidBlockRenderer",
+            "zone_liquid_mesh", "tesselate", srg, descriptor);
+        var code = method.instructions;
+        check(code.get(0) instanceof org.objectweb.asm.tree.VarInsnNode world && world.var == 1
+            && code.get(1) instanceof org.objectweb.asm.tree.VarInsnNode origin && origin.var == 2
+            && code.get(2) instanceof MethodInsnNode call && call.owner.equals("com/nobodiiiii/nexus/box/ZoneFluidView")
+            && call.name.equals("forMeshing") && call.desc.equals("(" + view + pos + ")" + view)
+            && code.get(3) instanceof org.objectweb.asm.tree.VarInsnNode store && store.getOpcode() == Opcodes.ASTORE
+            && store.var == 1, "Fluid sampling must only replace the tessellator's local view");
+    }
+
+    /** Read the actual replacement methods without loading any code from the sample JAR. */
+    private static void verifyBatchRenderer(String script, Path jar) throws Exception {
+        int backends = 0;
+        try (var archive = new ZipFile(jar.toFile())) {
+            for (var entries = archive.entries(); entries.hasMoreElements();) {
+                var entry = entries.nextElement();
+                if (!entry.getName().endsWith(".class")) continue;
+                var type = new ClassNode();
+                try (var stream = archive.getInputStream(entry)) {
+                    new ClassReader(stream).accept(type, ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
+                }
+                MethodNode layer = null, setup = null;
+                for (var method : type.methods) {
+                    if (method.name.equals("m_172993_")) layer = method;
+                    if (method.name.equals("m_194338_")) setup = method;
+                }
+                if (layer == null || setup == null) continue;
+                for (var method : List.of(layer, setup)) {
+                    String hook = method == layer ? "filter_zone_terrain_draw" : "center_zone_view_area";
+                    var before = method.instructions.toArray();
+                    applyTransform(script, true, type.name, hook, null, null, method);
+                    check(before.length != 0 && java.util.Arrays.equals(before, method.instructions.toArray()),
+                        "A replacement backend's own mesh path must stay untouched: " + type.name);
+                }
+                check(type.methods.stream().anyMatch(method -> method.name.equals("m_202430_")
+                    && method.desc.equals("(Lnet/minecraft/core/BlockPos;)Z")),
+                    "Verify native mesh readiness before admitting this renderer: " + type.name);
+                backends++;
+            }
+        }
+        check(backends == 1, "Expected exactly one SRG terrain replacement in " + jar);
+        System.out.println("PASS replacement setup, layer and readiness: " + jar.getFileName());
+    }
+
     private static void verifyTerrainDraw(String script, String mapping, boolean production) throws Exception {
         boolean joml = mapping.contains("\tresetProjectionMatrix (Lorg/joml/Matrix4f;)V m_252879_");
         String matrix = joml ? "Lorg/joml/Matrix4f;" : "Lcom/mojang/math/Matrix4f;";
@@ -1126,7 +1417,7 @@ public final class ZoneTickGateTest {
             check(!call.owner.equals("com/mojang/blaze3d/vertex/VertexBuffer") || !call.name.equals(production ? drawSrg : draw),
                 "Native terrain draw can bypass clipping");
             if (call.owner.equals("com/nobodiiiii/nexus/ZoneTerrainDraw") && call.name.equals("draw")) wrapped++;
-            if (renderHook(call, "beforeLayer") && call.desc.equals("(" + layer + ")V")) capture++;
+            if (renderHook(call, "sectionLayer") && call.desc.equals("()V")) capture++;
             if (call.owner.equals("net/minecraftforge/client/ForgeHooksClient") && call.name.equals("dispatchRenderStage")) stage++;
             if (call.owner.equals("com/nobodiiiii/nexus/ZoneTerrainDraw") && call.name.equals("skipChunk")) {
                 check(guard == null, "Expected a single terrain filter before per-chunk GL state");
@@ -1136,7 +1427,13 @@ public final class ZoneTickGateTest {
                 check(guard != null, "Terrain filter must precede the chunk uniform upload");
         }
         check(wrapped == 1 && capture == 1 && stage == 1,
-            "One native section pass, one capture hook and one Forge stage notification");
+            "One native section pass, one VBO marker and one Forge stage notification");
+        var area = NativeProjectileTest.allocate(net.minecraft.client.renderer.ViewArea.class);
+        area.chunks = new net.minecraft.client.renderer.chunk.ChunkRenderDispatcher.RenderChunk[24];
+        check(!ZoneSectionVisibility.usableGrid(area, 24) && !ZoneSectionVisibility.usableGrid(null, 24),
+            "A one-column compatibility grid is not a usable prewarm queue");
+        area.chunks = new net.minecraft.client.renderer.chunk.ChunkRenderDispatcher.RenderChunk[24 * 9];
+        check(ZoneSectionVisibility.usableGrid(area, 24), "A real native grid must retain its prewarm path");
         var test = guard == null ? null : guard.getNext();
         while (test != null && test.getOpcode() < 0) test = test.getNext();
         var jump = test == null ? null : test.getNext();
@@ -1153,6 +1450,47 @@ public final class ZoneTickGateTest {
             && ZoneRenderCapture.draws(box, false, edge) && !ZoneRenderCapture.draws(box, true, edge)
             && ZoneRenderCapture.draws(box, false, height) && !ZoneRenderCapture.draws(box, true, height),
             "Section clipping must be complementary at negative and half-open boundaries");
+        var column = ZoneBounds.nativeColumn(new com.nobodiiiii.nexus.bridge.ChunkKey(-1, 0), "1.7.10", java.util.UUID.randomUUID());
+        check(ZoneRenderCapture.draws(column, true, inside) && !ZoneRenderCapture.draws(column, false, inside)
+            && ZoneRenderCapture.draws(column, true, height) && !ZoneRenderCapture.draws(column, false, height)
+            && !ZoneRenderCapture.draws(column, true, edge) && ZoneRenderCapture.draws(column, false, edge),
+            "Native whole columns have no host-owned sections above or below the owner's build range");
+    }
+
+    // The level hook can preserve its argument even when the presenter already replaced it.
+    private static void verifyPresenterClock() throws Exception {
+        String owner = "com/nobodiiiii/nexus/ZoneFramePresenter";
+        String renderer = "net/minecraft/client/renderer/GameRenderer";
+        String platform = "com/nobodiiiii/nexus/ModernPlatform";
+        String descriptor = "(L" + renderer + ";FJZ)V";
+        // Active and hidden draws now share one native render site after the mode decision.
+        var present = nativeMethod(owner, null, "renderWorld", descriptor);
+        var calls = new java.util.ArrayList<String>();
+        for (var node : present.instructions)
+            if (node instanceof MethodInsnNode call && (call.owner.equals(owner) || call.owner.equals(platform)))
+                calls.add(call.name);
+        check(calls.equals(List.of("beginRender", "render", "endRender", "endRender")),
+            "A frame must select its mode, forward the clock once and release the camera on both exits " + calls);
+        verifyClockForwarding(owner, present, platform, descriptor, 1);
+        verifyClockForwarding(platform, nativeMethod(platform, null, "render", descriptor), renderer, "(FJZ)V", 1);
+    }
+
+    private static void verifyClockForwarding(String owner, MethodNode method, String renderer, String descriptor, int expected) throws Exception {
+        var frames = new Analyzer<>(new SourceInterpreter()).analyze(owner, method);
+        int draws = 0;
+        for (var node : method.instructions) {
+            check(!(node instanceof VarInsnNode store && store.getOpcode() == Opcodes.FSTORE && store.var == 1),
+                "Presenter overwrote the native render clock");
+            if (!(node instanceof MethodInsnNode call) || !call.owner.equals(renderer)
+                    || !call.name.equals("render") || !call.desc.equals(descriptor)) continue;
+            var frame = frames[method.instructions.indexOf(call)];
+            var partial = frame.getStack(frame.getStackSize() - 3);
+            check(partial.insns.size() == 1 && partial.insns.iterator().next() instanceof VarInsnNode load
+                && load.getOpcode() == Opcodes.FLOAD && load.var == 1,
+                "GameRenderer.render must interpolate the local world on its own clock, including hidden draws");
+            draws++;
+        }
+        check(draws == expected, "Missing native render call in " + owner);
     }
 
     private static void verifyLocalClock() throws Exception {
@@ -1186,6 +1524,7 @@ public final class ZoneTickGateTest {
             lastFixed = probe.x;
         }
         check(oldReversals == 10, "Phase-offset fixture failed to reproduce ten backwards steps");
+        verifyPresenterClock();
         System.out.println("PASS 原生 renderEntity 双时钟错相 21 ms、移动相机，旧插值倒退 10 次，原生插值倒退 0 次");
     }
 
@@ -1222,19 +1561,25 @@ public final class ZoneTickGateTest {
                 earlyDepth = capture.instructions.indexOf(node);
             if (call.owner.equals("com/nobodiiiii/nexus/ZoneMainComposite") && call.name.equals("resolve"))
                 resolved = capture.instructions.indexOf(node);
-            if (call.owner.equals("com/nobodiiiii/nexus/ZoneTranslucentPass") && call.name.equals("begin"))
+            if (call.owner.equals("com/nobodiiiii/nexus/ZoneRenderCapture") && call.name.equals("beginTransparency"))
                 transparency = capture.instructions.indexOf(node);
         }
-        check(readiness >= 0 && readiness < actorFlush && actorFlush < depth && depth < earlyDepth
-                && earlyDepth < resolved && resolved < transparency,
-            "Resolve the ready scene's depth before any native transparency is captured");
-        for (int index = earlyDepth; index < transparency; index++)
-            check(capture.instructions.get(index).getOpcode() != Opcodes.RETURN, "A missing early depth slot cannot abort scene capture");
+        check(readiness >= 0 && readiness < actorFlush && actorFlush < depth && depth < transparency
+                && earlyDepth < 0 && resolved < 0,
+            "Capture transparency after local opaque, without depending on the remote renderer");
+        var layers = nativeMethod("com/nobodiiiii/nexus/ZoneRenderCapture", null, "beginTransparency", "(ZI)V");
+        check(hookCount(layers, "com/nobodiiiii/nexus/ZoneTranslucentPass", "begin") == 1
+                && hookCount(layers, "com/nobodiiiii/nexus/ZoneTranslucentPass", "collectFragments") == 1
+                && hookCount(layers, "com/nobodiiiii/nexus/ZoneDepthExchange", "exchange") == 0
+                && hookCount(layers, "com/nobodiiiii/nexus/ZoneFramePairs", "present") == 0,
+            "Both transparency collectors must start without requesting a remote image or depth");
         var finish = nativeMethod("com/nobodiiiii/nexus/ZoneRenderCapture", null, "finishFrame", "()V");
         check(java.util.Arrays.stream(finish.instructions.toArray()).noneMatch(node -> node instanceof org.objectweb.asm.tree.FieldInsnNode field
             && field.name.equals("sectionsReady")), "One cold mesh cannot reject an otherwise usable scene");
         check(hookCount(finish, "com/nobodiiiii/nexus/ZoneFramePublisher", "publish") == 1
-            && hookCount(finish, "com/nobodiiiii/nexus/ZoneDepthExchange", "exchange") == 0,
+            && hookCount(finish, "com/nobodiiiii/nexus/ZoneDepthExchange", "exchange") == 0
+            && hookCount(finish, "com/nobodiiiii/nexus/ZoneFramePairs", "capture") == 1
+            && hookCount(finish, "com/nobodiiiii/nexus/ZoneFramePairs", "present") == 1,
             "Final capture publishes one atomic scene independently of the early depth lane");
         System.out.println("PASS 原生相机距离、真实区块缓存与不透明捕获顺序");
     }
@@ -1304,19 +1649,76 @@ public final class ZoneTickGateTest {
             check(fromZone.draws == 0 && fromMain.draws == 1 && aboveZone.draws == 1,
                 "Main must render only particles born outside the half-open zone volume");
             ZoneRenderCapture.begin(new ZoneFrameWire.RenderFrame(layout, bounds, 1, true, false, camera));
-            for (var particle : List.of(fromZone, fromMain, aboveZone)) ZoneParticleDraw.render(particle, null, null, 0);
+            // The camera owner has just crossed a tick boundary while the observer is mid-tick.
+            for (var particle : List.of(fromZone, fromMain, aboveZone)) ZoneParticleDraw.render(particle, null, null, .625f);
             check(fromZone.draws == 1 && fromMain.draws == 1 && aboveZone.draws == 1,
                 "Particle origin must survive movement across a negative-coordinate seam");
+            check(fromZone.partial == .625f, "Hidden particles must retain the observer's native interpolation");
         } finally { ZoneRenderCapture.detach(); }
         System.out.println("PASS " + Nexus.VERSION + " 粒子出生归属、半开高度和双侧互斥");
     }
 
+    private static void verifyRenderCells() {
+        long p = ZoneCells.pack(-1, 4, 1), q = ZoneCells.pack(9, 4, 1);
+        var first = ZoneCells.EMPTY.with(p, true);
+        var second = ZoneCells.EMPTY.with(q, true);
+        var tracker = new ZoneRenderCells();
+        var empty = ZoneBounds.emptyBox(0, 4, 0);
+        long lifetime = ZoneRenderCells.LIFETIME;
+        tracker.changed(empty.withCells(first.union(second)), empty.withCells(second), 0);
+        var retired = tracker.snapshot(1, at -> false);
+        tracker.changed(empty.withCells(second), empty, lifetime / 2);
+        check(tracker.snapshot(lifetime - 1, at -> false).size() == 2 && tracker.snapshot(lifetime, at -> false).equals(second)
+            && retired.equals(first), "Later breaks cannot extend an older cell or mutate an in-flight camera");
+        tracker.changed(empty, empty.withCells(second), lifetime);
+        check(tracker.snapshot(lifetime, at -> false).isEmpty(), "Re-placing a single cell cancels its render override");
+        var full = ZoneCells.EMPTY;
+        for (int i = 0; i < ZoneBounds.MAX_COLUMNS; ++i) full = full.with(ZoneCells.pack(i * 16, 4, 1), true);
+        tracker.changed(empty.withCells(first), empty.withCells(full), lifetime);
+        check(tracker.snapshot(lifetime, at -> false).isEmpty(), "Held cells cannot evict a live column or exceed its limit");
+
+        var layout = new ZoneFrameWire.RenderLayout(1, 1, 32, 32);
+        var eye = new ZoneCameraMath.Vec3(-.5, 4, -8);
+        for (var terrain : List.of(empty, ZoneBounds.blockBox(-3, 2, 0, 3, 6, 3))) {
+            boolean sourceSpecial = terrain.empty();
+            var live = terrain.withCells(first);
+            var before = new ZoneCameraMath.CameraFramePacket(1, eye, 0, 0, 0, 90, .05f, 64, 32, 32, 0, 1, 1, 1, live);
+            var after = new ZoneCameraMath.CameraFramePacket(2, eye, 0, 0, 0, 90, .05f, 64, 32, 32, 0, 1, 1, 1,
+                ZoneRenderCells.scene(terrain, retired, null), null, terrain);
+            var expired = new ZoneCameraMath.CameraFramePacket(3, eye, 0, 0, 0, 90, .05f, 64, 32, 32, 0, 1, 1, 1, terrain);
+            try {
+                ZoneRenderCapture.begin(new ZoneFrameWire.RenderFrame(layout, live, 1, sourceSpecial, false, before));
+                var fragment = new ParticleProbe(-.25, 4, 1);
+                ZoneParticleDraw.born(fragment);
+                fragment.moveTo(1, 4, 1);
+                var source = new ZoneFrameWire.RenderFrame(layout, terrain, 1, sourceSpecial, false, after);
+                ZoneRenderCapture.begin(source);
+                ZoneParticleDraw.render(fragment, null, null, 0);
+                check(fragment.draws == 1 && source.ownsScene(-.25, 4, 1) && !source.ownsScene(0, 4, 1)
+                    && source.bounds.ownsBlock(-1, 4, 1) != sourceSpecial
+                    && source.sceneBounds().ownsBlock(-1, 4, 1) == sourceSpecial,
+                    "The whole cell retains its render owner without holding gameplay or its neighbours");
+                ZoneRenderCapture.begin(new ZoneFrameWire.RenderFrame(layout, terrain, 1, !sourceSpecial, true, after));
+                ZoneParticleDraw.render(fragment, null, null, 0);
+                check(fragment.draws == 1, "The two sides must not duplicate debris");
+                ZoneRenderCapture.begin(new ZoneFrameWire.RenderFrame(layout, terrain, 1, sourceSpecial, false, expired));
+                ZoneParticleDraw.render(fragment, null, null, 0);
+                check(fragment.draws == 1, "Expired origin must stop contributing");
+                if (terrain.empty()) check(ZoneCameraMath.scissor(after) != null && ZoneCameraMath.peerArea(after, false) != null
+                    && ZoneRenderCapture.drawsColumn(source, -16, 0, 0)
+                    && ZoneCameraMath.peerArea(expired, false) == null, "Last-cell section and crop expire together");
+            } finally { ZoneRenderCapture.detach(); }
+        }
+        System.out.println("PASS whole-cell rendering, inverse ownership, independent expiry, capacity and replacement");
+    }
+
     private static final class ParticleProbe extends Particle {
         int draws;
+        float partial;
         ParticleProbe(double x, double y, double z) { super(null, x, y, z); }
         void moveTo(double x, double y, double z) { setPos(x, y, z); }
         @Override public ParticleRenderType getRenderType() { return ParticleRenderType.PARTICLE_SHEET_TRANSLUCENT; }
-        @Override public void render(VertexConsumer buffer, Camera camera, float partial) { draws++; }
+        @Override public void render(VertexConsumer buffer, Camera camera, float partial) { draws++; this.partial = partial; }
     }
 
     private static void verify(String script, boolean production) throws Exception {
@@ -1335,15 +1737,15 @@ public final class ZoneTickGateTest {
 
     private static void verifyMutation(String script, boolean production) throws Exception {
         MethodNode method = transform(script, production, CHUNK, "track_direct_block_mutations", "setBlockState", BLOCK_SRG, MUTATION);
-        verifyEarlyReturn(method, 2, "canMutate", Opcodes.ACONST_NULL, Opcodes.ARETURN, "NativeMutationFence");
-        check(ZoneTicketManager.canMutate(null, null), "Ordinary worlds must keep vanilla chunk mutation admission");
+        verifyEarlyReturn(method, 3, "canMutate", Opcodes.ACONST_NULL, Opcodes.ARETURN, "NativeMutationFence");
+        check(ZoneTicketManager.canMutate(null, null, null), "Ordinary worlds must keep vanilla chunk mutation admission");
     }
 
     private static void verifyTileFences(String script, boolean production) throws Exception {
         String position = "Lnet/minecraft/core/BlockPos;";
         MethodNode lookup = transform(script, production, CHUNK, "filter_zone_block_entity_lookups", "getBlockEntity", "m_5685_",
             "(" + position + "Lnet/minecraft/world/level/chunk/LevelChunk$EntityCreationType;)Lnet/minecraft/world/level/block/entity/BlockEntity;");
-        verifyEarlyReturn(lookup, 3, "canReadTile", Opcodes.ACONST_NULL, Opcodes.ARETURN, "NativeTileLookupFence");
+        verifyEarlyReturn(lookup, 3, "canReadTile", Opcodes.ALOAD, Opcodes.ARETURN, "NativeTileLookupFence");
         MethodNode ticker = transform(script, production, CHUNK, "filter_zone_block_entity_ticks", "isTicking", "m_156410_", "(" + position + ")Z");
         verifyEarlyReturn(ticker, 2, "canTickTile", Opcodes.ICONST_0, Opcodes.IRETURN, "NativeTileTickFence");
         MethodNode container = transform(script, production, "net/minecraft/world/level/block/entity/HopperBlockEntity",
@@ -1358,8 +1760,14 @@ public final class ZoneTickGateTest {
         for (int argument = 0; argument < arguments; argument++) guard = guard.getNext();
         check(guard instanceof MethodInsnNode call && call.owner.equals(HOOK) && call.name.equals(hook), "Native guard must be at method entry");
         var branch = guard.getNext();
-        check(branch.getOpcode() == Opcodes.IFNE && branch.getNext().getOpcode() == deniedValue
-            && branch.getNext().getNext().getOpcode() == deniedReturn, "Denied operation can reach native code");
+        var result = branch.getNext();
+        check(branch.getOpcode() == Opcodes.IFNE && result.getOpcode() == deniedValue,"Missing native bypass");
+        if (hook.equals("canReadTile")) {
+            result = result.getNext().getNext();
+            check(result instanceof MethodInsnNode tile && tile.owner.endsWith("/ModernTerrain") && tile.name.equals("tile"),
+                "Foreign chunk lookup must resolve the scoped capability view");
+        }
+        check(result.getNext().getOpcode() == deniedReturn, "Denied operation can reach native code");
         check(method.visibleAnnotations.stream().anyMatch(annotation -> annotation.desc.equals("L" + HOOK + "$" + marker + ";")),
             "Native fence did not attest its installation");
     }
@@ -1373,6 +1781,49 @@ public final class ZoneTickGateTest {
         check(method.visibleAnnotations.stream().anyMatch(annotation -> annotation.desc.equals("L" + HOOK + "$NativeEntityFence;")),
             "Entity tick gate did not attest its installation");
         check(ZoneTicketManager.canTickEntity(null, null), "Ordinary worlds must keep vanilla entity tick admission");
+        check(java.util.Arrays.stream(method.instructions.toArray()).anyMatch(n -> n instanceof MethodInsnNode call
+            && call.owner.endsWith("/ModernTerrain") && call.name.equals("tickMob")), "Missing native entity read scope");
+    }
+
+    private static void verifyTerrainQueries(String script, String mapping) throws Exception {
+        var engine = new NashornScriptEngineFactory().getScriptEngine(name -> name.startsWith("org.objectweb.asm."));
+        engine.eval(script.replace("var ASMAPI = Java.type('net.minecraftforge.coremod.api.ASMAPI');",
+            "var ASMAPI = {mapMethod:function(name){return name;},log:function(){}};"));
+        String[] names = engine.eval("var terrainHooks = initializeCoreMod(); Object.keys(terrainHooks).filter(function(n) {"
+            + "return n.indexOf('terrain_') === 0;}).join(',')").toString().split(",");
+        var ownerName = "com/nobodiiiii/nexus/ModernTerrain";
+        var type = new ClassNode();
+        try (var in = ZoneTickGateTest.class.getClassLoader().getResourceAsStream(ownerName+".class")) {
+            new ClassReader(in).accept(type,0);
+        }
+        for (String name : names) {
+            String owner = engine.eval("var terrainHook=terrainHooks."+name+"; terrainHook.target['class']").toString().replace('.','/');
+            String srg = engine.eval("terrainHook.target.methodName").toString();
+            String desc = engine.eval("terrainHook.target.methodDesc").toString();
+            int start = mapping.indexOf("\n"+owner+" ");
+            int index = mapping.indexOf(" "+desc+" "+srg,start);
+            check(start >= 0 && index > start, "Missing mapped terrain query " + owner + "." + name);
+            String dev = mapping.substring(mapping.lastIndexOf('\t',index)+1,index);
+            for (boolean production : new boolean[]{false,true}) {
+                String jar = production ? System.getProperty("nexus.audit.handoffSrg") : null;
+                MethodNode method = nativeMethod(owner,jar,jar == null ? dev : srg,desc);
+                engine.put("nativeQuery", method);
+                engine.eval("terrainHook.transformer(nativeQuery)");
+                new Analyzer<>(new BasicVerifier()).analyze(owner,method);
+                int calls = 0;
+                for (var instruction : method.instructions) {
+                    if (instruction instanceof MethodInsnNode c && c.owner.equals(ownerName)) {
+                        check(type.methods.stream().anyMatch(m -> m.name.equals(c.name) && m.desc.equals(c.desc)
+                            && (m.access & (Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC)) == (Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC)),
+                            "Missing terrain query binding " + c.name + c.desc);
+                        calls++;
+                    }
+                }
+                check(calls == (name.equals("terrain_tile") ? 2 : 1),"Missing or duplicate terrain hook " + name);
+            }
+        }
+        check(names.length == 43, "Incomplete terrain query hooks");
+        System.out.println("PASS 43 terrain, section, palette, height and native callback hooks on dev and SRG");
     }
 
     private static void verifyObserver(String script, boolean production) throws Exception {
@@ -1381,6 +1832,29 @@ public final class ZoneTickGateTest {
         checkObserverFence(tick, "NativeObserverTickFence");
         checkObserverFence(save, "NativeObserverSaveFence");
         check(ZoneObserverSession.permitsSimulation(null), "Ordinary players must keep their simulation and saves");
+        if (!production) verifyObserverTracking();
+    }
+
+    private static void verifyObserverTracking() throws Exception {
+        var type = new ClassNode();
+        try (var in = ZoneTickGateTest.class.getClassLoader().getResourceAsStream(OBSERVER + ".class")) {
+            new ClassReader(in).accept(type, 0);
+        }
+        var paths = new java.util.HashSet<String>();
+        boolean moved = false, teleported = false;
+        for (var method : type.methods) for (var op : method.instructions) {
+            if (!(op instanceof MethodInsnNode call)) continue;
+            if (call.owner.equals(OBSERVER) && call.name.equals("teleportView")) paths.add(method.name);
+            if (!method.name.equals("teleportView")) continue;
+            if (call.name.equals("teleport")) teleported = true;
+            if (call.owner.equals("net/minecraft/server/level/ServerChunkCache") && call.name.equals("move")) {
+                check(teleported && !moved, "Move the native watch center once after the teleport");
+                moved = true;
+            }
+        }
+        check(moved && paths.equals(java.util.Set.of("joinBox", "followSharedView", "apply")),
+            "Missing observer or landing subscription while movement is fenced " + paths);
+        System.out.println("PASS native watch center on observer join, camera follow and landing before movement");
     }
 
     private static void checkObserverFence(MethodNode method, String marker) {
@@ -1399,13 +1873,13 @@ public final class ZoneTickGateTest {
             || hook.equals("share_zone_world_projection") || hook.equals("capture_zone_world") || hook.equals("center_zone_view_area")
             || hook.equals("filter_zone_terrain_draw"))
             ? System.getProperty("nexus.audit.nativeSrg", System.getProperty("nexus.audit.particleSrg")) : null;
-        if (production && (hook.startsWith("nexus_window_") || hook.equals("wake_zone_control") || hook.equals("sync_zone_pause") || hook.endsWith("_zone_packets") || hook.startsWith("route_window_")
-            || hook.startsWith("cross_zone_") || hook.startsWith("zone_screen_")
-            || hook.equals("scope_zone_entities") || hook.equals("capture_zone_world")
-            || hook.equals("schedule_zone_frame") || hook.equals("shutdown_zone_frames") || hook.equals("invalidate_zone_prewarm_light")
+        if (production && (hook.equals("filter_zone_entity_root_ticks") || hook.startsWith("nexus_window_") || hook.equals("wake_zone_control") || hook.equals("sync_zone_pause") || hook.endsWith("_zone_packets") || hook.startsWith("route_window_")
+            || hook.startsWith("cross_zone_") || hook.startsWith("zone_screen_") || hook.startsWith("zone_feedback_")
+            || hook.equals("scope_zone_entities") || hook.equals("scope_zone_block_entities") || hook.equals("capture_zone_world") || hook.equals("zone_liquid_mesh")
+            || hook.equals("zone_block_geometry") || hook.equals("schedule_zone_frame") || hook.equals("shutdown_zone_frames") || hook.equals("invalidate_zone_prewarm_light")
             || hook.equals("fence_chat_command_task") || hook.equals("drain_projection_before_stop")
-            || hook.equals("avoid_saving_unvalidated_projection_cache") || hook.equals("track_projection_storage")
-            || hook.equals("reject_canceled_projection_start")))
+            || hook.equals("load_authority_before_generation") || hook.equals("avoid_saving_unvalidated_projection_cache") || hook.equals("track_projection_storage")
+            || hook.equals("check_native_world_selection") || hook.equals("reject_canceled_projection_start")))
             srgJar = System.getProperty("nexus.audit.handoffSrg");
         String nativeName = srgJar == null ? name : srg;
         MethodNode method = nativeMethod(owner, srgJar, nativeName, descriptor);
@@ -1417,9 +1891,20 @@ public final class ZoneTickGateTest {
                     if (call.name.equals(nestedMappings[i])) call.name = nestedMappings[i + 1];
             }
         }
+        return applyTransform(script, production, owner, hook, name, srg, method);
+    }
+
+    private static MethodNode applyTransform(String script, boolean production, String owner, String hook, String name,
+                                             String srg, MethodNode method) throws Exception {
         String api = "var ASMAPI = Java.type('net.minecraftforge.coremod.api.ASMAPI');";
         String mappedApi = production ? "var ASMAPI = {mapMethod:function(name){return name;},log:function(){}};"
             : "var ASMAPI = {mapMethod:function(name){return name === '" + srg + "' ? '" + name + "' : name;},log:function(){}};";
+        if (hook.equals("load_authority_before_generation")) {
+            mappedApi += production ? " ASMAPI.mapField=function(name){return name;};"
+                : " ASMAPI.mapField=function(name){return name==='f_140133_'?'level':name;};"
+                    + " var mapTarget=ASMAPI.mapMethod; ASMAPI.mapMethod=function(name){"
+                    + "return name==='m_214963_'||name==='m_140427_'?'readChunk':mapTarget(name);};";
+        }
         check(script.contains(api), "Missing Forge mapping entry point");
         var engine = new NashornScriptEngineFactory().getScriptEngine(typeName -> typeName.startsWith("org.objectweb.asm."));
         engine.eval(script.replace(api, mappedApi));

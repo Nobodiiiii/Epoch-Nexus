@@ -1,15 +1,14 @@
 package com.nobodiiiii.nexus.box;
 
 import com.google.gson.JsonObject;
-import com.google.gson.JsonParser;
+import com.google.gson.JsonArray;
+import com.nobodiiiii.nexus.bridge.ItemIdentity;
+import com.nobodiiiii.nexus.bridge.PortableItem;
 import com.nobodiiiii.nexus.runtime.AtomicFiles;
 
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
-import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.channels.OverlappingFileLockException;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
@@ -21,9 +20,8 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.regex.Pattern;
-import java.util.zip.CRC32C;
 
-/** Single-writer coordinator log. Open, recovery and advancement run on the I/O worker. */
+/** Session ledger. Only unresolved jobs cross a clean session boundary. */
 public final class BoundaryTransferLedger implements AutoCloseable {
     public enum Kind { ITEM, FLUID, ENERGY }
     public enum Phase { PENDING_DEBIT, IN_FLIGHT, CREDITED, ROLLED_BACK }
@@ -31,13 +29,13 @@ public final class BoundaryTransferLedger implements AutoCloseable {
     public enum Next { WAIT, DEBIT_SOURCE, CREDIT_TARGET, REJECT_TARGET, SETTLE_SOURCE, ROLLBACK_SOURCE, DONE }
 
     public static final int MAX_WORK_PER_TICK = 64;
-    private static final int MAX_RECORD_BYTES = 128 * 1024;
+    static final int RECENT_LIMIT = MAX_WORK_PER_TICK * 8;
     private static final Pattern RESOURCE_ID = Pattern.compile("[a-z0-9_.-]+:[a-z0-9_./-]+");
 
     public record Endpoint(String instanceId, int x, int y, int z) {
         public Endpoint {
             BlockBoxManifest.requireInstance(instanceId);
-            ProxyDeltaBatch.validatePosition(x, y, z);
+            BlockBoxManifest.requirePosition(x, y, z);
         }
 
         JsonObject json() { return AtomicFiles.objectOf("instanceId", instanceId, "x", x, "y", y, "z", z); }
@@ -48,72 +46,128 @@ public final class BoundaryTransferLedger implements AutoCloseable {
         }
     }
 
-    public record Resource(Kind kind, String id, long amount, String nbt) {
+    /** Shared key for balancing, reservations and stock. Receipt equality remains exact. */
+    record ResourceKey(Kind kind, ItemIdentity item, String fluidId, String fluidTag) {
+        boolean matches(Resource value) {
+            return value!=null && kind==value.kind() && (item!=null ? item.equals(value.item().identity())
+                : fluidId.equals(value.fluidId()) && fluidTag.equals(value.fluidTag()));
+        }
+    }
+
+    /** The native quantity may exceed the item codec's count field. Keep only a unit
+     * in the descriptor. Receipts retain the exact request, matching uses its identity. */
+    public record Resource(Kind kind, long amount, PortableItem item, String fluidId, String fluidTag) {
+        public Resource(Kind kind, String id, long amount, String nbt) {
+            this(kind, amount, kind == Kind.ITEM ? new PortableItem(new ItemIdentity(id,nbt),1,null,"",0) : null,
+                kind == Kind.ITEM ? "" : id, kind == Kind.ITEM ? "" : nbt);
+        }
+
         public Resource {
             Objects.requireNonNull(kind);
-            Objects.requireNonNull(id);
-            Objects.requireNonNull(nbt);
-            if (amount <= 0 || nbt.length() > 16_384 || id.length() > 256
-                || (kind == Kind.ENERGY ? !id.isEmpty() || !nbt.isEmpty() : !RESOURCE_ID.matcher(id).matches()))
+            Objects.requireNonNull(fluidId);
+            Objects.requireNonNull(fluidTag);
+            if (amount <= 0 || (kind == Kind.ITEM) != (item != null)
+                || item != null && (item.count()!=1 || item.slot()!=null || item.identity().data().length()>16_384
+                    || item.identity().id().length()>256)
+                || (kind == Kind.FLUID ? fluidTag.length()>16_384 || fluidId.length()>256 || !RESOURCE_ID.matcher(fluidId).matches()
+                    : !fluidId.isEmpty() || !fluidTag.isEmpty()))
                 throw new IllegalArgumentException("无效边界转运资源");
         }
 
+        public String id() { return item == null ? fluidId : item.identity().id(); }
+        public String nbt() { return item == null ? fluidTag : item.identity().data(); }
+        ResourceKey key() { return new ResourceKey(kind,item==null ? null : item.identity(),fluidId,fluidTag); }
+        public boolean sameIdentity(Resource other) { return key().matches(other); }
+        public Resource withAmount(long count) { return count == amount ? this : new Resource(kind, count, item, fluidId, fluidTag); }
+        public static Resource item(PortableItem unit, long amount) { return new Resource(Kind.ITEM,amount,unit,"",""); }
         public static Resource energy(long amount) { return new Resource(Kind.ENERGY, "", amount, ""); }
 
-        JsonObject json() { return AtomicFiles.objectOf("kind", kind, "id", id, "amount", amount, "nbt", nbt); }
+        JsonObject json() {
+            var data=AtomicFiles.objectOf("kind",kind,"id",id(),"amount",amount,"nbt",nbt());
+            if (item!=null) {
+                if (!item.icon().isEmpty()) data.addProperty("icon",item.icon());
+                if (item.limit()!=0) data.addProperty("limit",item.limit());
+            }
+            return data;
+        }
 
         static Resource read(JsonObject data) {
-            return new Resource(Kind.valueOf(BoxJson.string(data.get("kind"))), BoxJson.string(data.get("id")),
-                BoxJson.number(data.get("amount")), BoxJson.string(data.get("nbt")));
+            return read(Kind.valueOf(BoxJson.string(data.get("kind"))),data);
+        }
+        static Resource read(Kind kind,JsonObject data) {
+            String id=BoxJson.string(data.get("id")), nbt=BoxJson.string(data.get("nbt"));
+            long amount=BoxJson.number(data.get("amount"));
+            if (kind!=Kind.ITEM) return new Resource(kind,id,amount,nbt);
+            return item(new PortableItem(new ItemIdentity(id,nbt),1,null,
+                data.has("icon") ? BoxJson.string(data.get("icon")) : "",
+                data.has("limit") ? BoxJson.integer(data.get("limit")) : 0),amount);
         }
     }
 
     public record Transfer(UUID txId, UUID zoneId, long geometryRevision, long scopeEpoch,
-                           Endpoint source, Endpoint target, Resource resource) {
+                           Endpoint source, Endpoint target, Resource resource, int face, boolean returning) {
+        public Transfer(UUID txId, UUID zoneId, long geometryRevision, long scopeEpoch,
+                        Endpoint source, Endpoint target, Resource resource) {
+            this(txId, zoneId, geometryRevision, scopeEpoch, source, target, resource, -1, false);
+        }
+
         public Transfer {
             Objects.requireNonNull(txId);
             Objects.requireNonNull(zoneId);
             Objects.requireNonNull(source);
             Objects.requireNonNull(target);
             Objects.requireNonNull(resource);
-            if (geometryRevision < 0 || scopeEpoch < 1 || source.instanceId.equals(target.instanceId))
+            if (geometryRevision < 0 || scopeEpoch < 1 || source.instanceId.equals(target.instanceId) || face < -1 || face > 5)
                 throw new IllegalArgumentException("无效边界转运端点或代次");
         }
 
-        public void validateFor(BlockBoxManifest manifest) {
+        public void validateFor(ResourceScope manifest) {
             boolean endpointsMatch = source.instanceId.equals(manifest.mainInstanceId()) && target.instanceId.equals(manifest.targetInstanceId())
                 || source.instanceId.equals(manifest.targetInstanceId()) && target.instanceId.equals(manifest.mainInstanceId());
-            if (!zoneId.equals(manifest.zoneId()) || geometryRevision != manifest.geometryRevision() || scopeEpoch != manifest.scopeEpoch()
-                || !endpointsMatch || !manifest.bounds().isBoundaryBlock(source.x, source.y, source.z)
-                || !manifest.bounds().isBoundaryBlock(target.x, target.y, target.z))
-                throw new IllegalArgumentException("转运与当前方块盒边界不符");
+            boolean mirrored = source.x == target.x && source.y == target.y && source.z == target.z;
+            boolean boundary = !mirrored && manifest.bounds().isBlockBox()
+                && manifest.bounds().isBoundaryBlock(source.x, source.y, source.z)
+                && manifest.bounds().isBoundaryBlock(target.x, target.y, target.z);
+            if (manifest instanceof ResourceScope.Columns || !zoneId.equals(manifest.zoneId())
+                || geometryRevision != manifest.geometryRevision() || scopeEpoch != manifest.scopeEpoch()
+                || !endpointsMatch || !mirrored && !boundary)
+                throw new IllegalArgumentException("转运与当前世界接口或坐标不符");
         }
 
         JsonObject json() {
             return AtomicFiles.objectOf("txId", txId, "zoneId", zoneId, "geometryRevision", geometryRevision, "scopeEpoch", scopeEpoch,
-                "source", source.json(), "target", target.json(), "resource", resource.json());
+                "source", source.json(), "target", target.json(), "resource", resource.json(), "face", face, "returning", returning);
         }
 
         static Transfer read(JsonObject data) {
             return new Transfer(BoxJson.uuid(data.get("txId")), BoxJson.uuid(data.get("zoneId")),
                 BoxJson.number(data.get("geometryRevision")), BoxJson.number(data.get("scopeEpoch")),
                 Endpoint.read(data.getAsJsonObject("source")), Endpoint.read(data.getAsJsonObject("target")),
-                Resource.read(data.getAsJsonObject("resource")));
+                Resource.read(data.getAsJsonObject("resource")), BoxJson.integer(data.get("face")),
+                data.get("returning").getAsBoolean());
         }
     }
 
-    /** A receipt accompanies the same durable endpoint checkpoint as the resource and escrow change. */
-    public record Receipt(Transfer transfer, ReceiptState state) {
+    /** An endpoint updates the receipt alongside its local balance on the server thread. */
+    public record Receipt(Transfer transfer, ReceiptState state, long amount) {
+        public Receipt(Transfer transfer, ReceiptState state) {
+            this(transfer, state, state == ReceiptState.REJECTED || state == ReceiptState.ROLLED_BACK
+                ? 0 : transfer.resource().amount());
+        }
+
         public Receipt {
             Objects.requireNonNull(transfer);
             Objects.requireNonNull(state);
+            boolean empty = state == ReceiptState.REJECTED || state == ReceiptState.ROLLED_BACK;
+            if (amount < 0 || amount > transfer.resource().amount() || (amount == 0) != empty)
+                throw new IllegalArgumentException("转运回执数量无效");
         }
 
         boolean source() { return state == ReceiptState.DEBITED || state == ReceiptState.SETTLED || state == ReceiptState.ROLLED_BACK; }
         Endpoint endpoint() { return source() ? transfer.source : transfer.target; }
-        JsonObject json() { return AtomicFiles.objectOf("transfer", transfer.json(), "state", state); }
-        static Receipt read(JsonObject data) {
-            return new Receipt(Transfer.read(data.getAsJsonObject("transfer")), ReceiptState.valueOf(BoxJson.string(data.get("state"))));
+        public JsonObject json() { return AtomicFiles.objectOf("transfer", transfer.json(), "state", state, "amount", amount); }
+        public static Receipt read(JsonObject data) {
+            return new Receipt(Transfer.read(data.getAsJsonObject("transfer")), ReceiptState.valueOf(BoxJson.string(data.get("state"))), BoxJson.number(data.get("amount")));
         }
     }
 
@@ -130,27 +184,45 @@ public final class BoundaryTransferLedger implements AutoCloseable {
         public boolean complete() { return settled || phase == Phase.ROLLED_BACK; }
     }
 
-    private final FileChannel file;
+    private final Path snapshot;
+    private final FileChannel lock;
+    private final LinkedHashSet<UUID> recent = new LinkedHashSet<>();
     private final Map<UUID, Entry> entries = new LinkedHashMap<>();
     private final LinkedHashSet<UUID> pending = new LinkedHashSet<>();
-    private boolean failed;
 
-    public static BoundaryTransferLedger open(Path ledgerFile) throws IOException {
-        Files.createDirectories(ledgerFile.toAbsolutePath().getParent());
-        FileChannel file = FileChannel.open(ledgerFile, StandardOpenOption.CREATE, StandardOpenOption.READ, StandardOpenOption.WRITE);
+
+    public static BoundaryTransferLedger open(Path snapshot) throws IOException {
+        Files.createDirectories(snapshot.toAbsolutePath().getParent());
+        var lock = FileChannel.open(snapshot.resolveSibling(snapshot.getFileName() + ".lock"),
+            StandardOpenOption.CREATE, StandardOpenOption.WRITE);
         try {
-            if (file.tryLock() == null) throw new IOException("方块盒转运账本已有写者");
-            var ledger = new BoundaryTransferLedger(file);
-            ledger.replay();
+            if (lock.tryLock() == null) throw new IOException("方块盒转运账本已有写者");
+            var ledger = new BoundaryTransferLedger(snapshot, lock);
+            if (Files.exists(snapshot)) ledger.restore(AtomicFiles.readObject(snapshot));
             return ledger;
         } catch (IOException | RuntimeException | Error failure) {
-            try { file.close(); } catch (IOException closing) { failure.addSuppressed(closing); }
+            try { lock.close(); } catch (IOException closing) { failure.addSuppressed(closing); }
             if (failure instanceof OverlappingFileLockException) throw new IOException("方块盒转运账本已有写者", failure);
+            if (failure instanceof RuntimeException) throw new IOException("无效的待结算转运", failure);
             throw failure;
         }
     }
 
-    private BoundaryTransferLedger(FileChannel file) { this.file = file; }
+    private BoundaryTransferLedger(Path snapshot, FileChannel lock) {
+        this.snapshot = snapshot;
+        this.lock = lock;
+    }
+
+    private void restore(JsonObject root) throws IOException {
+        if (BoxJson.integer(root.get("schema")) != 1) throw new IOException("无效的待结算转运格式");
+        for (var element : root.getAsJsonArray("pending")) {
+            var saved = element.getAsJsonObject();
+            var transfer = Transfer.read(saved.getAsJsonObject("transfer"));
+            var phase = Phase.valueOf(BoxJson.string(saved.get("phase")));
+            if (phase == Phase.ROLLED_BACK || entries.containsKey(transfer.txId)) throw new IOException("无效或重复的待结算转运");
+            install(new Entry(transfer, phase, false));
+        }
+    }
 
     public Entry entry(UUID txId) { return entries.get(txId); }
 
@@ -164,12 +236,11 @@ public final class BoundaryTransferLedger implements AutoCloseable {
             return existing;
         }
         var entry = new Entry(transfer, Phase.PENDING_DEBIT, false);
-        append(AtomicFiles.objectOf("transfer", transfer.json()));
         install(entry);
         return entry;
     }
 
-    /** Round-robin visits only work that still has a durable step to complete. */
+    /** Round-robin visits only work that still needs a response. */
     public List<UUID> work(int budget) {
         if (budget < 0) throw new IllegalArgumentException("转运预算不能为负");
         int count = Math.min(pending.size(), Math.min(budget, MAX_WORK_PER_TICK));
@@ -197,6 +268,10 @@ public final class BoundaryTransferLedger implements AutoCloseable {
         if (entry == null) throw new IllegalArgumentException("未知转运 ID");
         var debit = state(entry, source, true);
         var credit = state(entry, target, false);
+        if (credit == ReceiptState.CREDITED && debit != null &&
+            (target.receipt().amount() > source.receipt().amount()
+                || debit == ReceiptState.SETTLED && source.receipt().amount() != target.receipt().amount()))
+            throw inconsistent();
         if (entry.phase == Phase.ROLLED_BACK) {
             if (credit == ReceiptState.CREDITED || debit == ReceiptState.SETTLED) throw inconsistent();
             return Next.DONE;
@@ -247,7 +322,6 @@ public final class BoundaryTransferLedger implements AutoCloseable {
 
     private Entry transition(Entry before, Phase phase, boolean settled) throws IOException {
         var next = next(before, phase, settled);
-        append(AtomicFiles.objectOf("txId", before.transfer.txId, "phase", phase, "settled", settled));
         install(next);
         return next;
     }
@@ -264,80 +338,38 @@ public final class BoundaryTransferLedger implements AutoCloseable {
     }
 
     private void install(Entry entry) {
-        entries.put(entry.transfer.txId, entry);
-        if (entry.complete()) pending.remove(entry.transfer.txId);
-        else pending.add(entry.transfer.txId);
-    }
-
-    private void append(JsonObject data) throws IOException {
-        String envelope = AtomicFiles.objectOf("record", data, "crc32c", checksum(data)).toString();
-        byte[] bytes = (envelope + "\n").getBytes(StandardCharsets.UTF_8);
-        if (bytes.length > MAX_RECORD_BYTES) throw new IOException("转运日志记录过大");
-        try {
-            ByteBuffer remaining = ByteBuffer.wrap(bytes);
-            while (remaining.hasRemaining()) file.write(remaining);
-            file.force(true);
-        } catch (IOException uncertain) {
-            failed = true;
-            throw uncertain;
+        UUID id = entry.transfer.txId;
+        entries.put(id, entry);
+        if (!entry.complete()) {
+            pending.add(id);
+            return;
         }
-    }
-
-    private void replay() throws IOException {
-        var chunk = ByteBuffer.allocate(8192);
-        var line = new ByteArrayOutputStream();
-        long offset = 0, lastRecord = 0;
-        while (file.read(chunk) > 0) {
-            chunk.flip();
-            while (chunk.hasRemaining()) {
-                byte b = chunk.get();
-                offset++;
-                if (b == '\n') {
-                    replayLine(line);
-                    line.reset();
-                    lastRecord = offset;
-                } else {
-                    if (line.size() >= MAX_RECORD_BYTES - 1) throw new IOException("转运日志记录过大");
-                    line.write(b);
-                }
-            }
-            chunk.clear();
+        pending.remove(id);
+        recent.add(id);
+        if (recent.size() > RECENT_LIMIT) {
+            UUID oldest = recent.iterator().next();
+            recent.remove(oldest);
+            entries.remove(oldest);
         }
-        if (offset != lastRecord) file.truncate(lastRecord);
-        file.force(true);
-        file.position(lastRecord);
-    }
-
-    private void replayLine(ByteArrayOutputStream line) throws IOException {
-        try {
-            var envelope = JsonParser.parseString(line.toString(StandardCharsets.UTF_8)).getAsJsonObject();
-            var data = envelope.getAsJsonObject("record");
-            if (checksum(data) != BoxJson.number(envelope.get("crc32c"))) throw new IllegalArgumentException("校验和不符");
-            if (data.has("transfer")) {
-                var transfer = Transfer.read(data.getAsJsonObject("transfer"));
-                if (entries.containsKey(transfer.txId)) throw new IllegalArgumentException("转运 ID 重复");
-                install(new Entry(transfer, Phase.PENDING_DEBIT, false));
-                return;
-            }
-            var old = entries.get(BoxJson.uuid(data.get("txId")));
-            var settled = data.get("settled");
-            if (old == null || settled == null || !settled.isJsonPrimitive() || !settled.getAsJsonPrimitive().isBoolean())
-                throw new IllegalArgumentException("转运状态记录无效");
-            install(next(old, Phase.valueOf(BoxJson.string(data.get("phase"))), settled.getAsBoolean()));
-        } catch (RuntimeException invalid) {
-            throw new IOException("转运日志含有无效的完整记录", invalid);
-        }
-    }
-
-    private static long checksum(JsonObject data) {
-        var crc = new CRC32C();
-        crc.update(data.toString().getBytes(StandardCharsets.UTF_8));
-        return crc.getValue();
     }
 
     private void requireOpen() throws IOException {
-        if (failed || !file.isOpen()) throw new IOException("请重新打开转运账本以确认最终事务状态");
+        if (!lock.isOpen()) throw new IOException("转运账本已关闭");
     }
 
-    @Override public void close() throws IOException { file.close(); }
+    @Override public void close() throws IOException {
+        if (!lock.isOpen()) return;
+        try (lock) {
+            if (pending.isEmpty()) {
+                Files.deleteIfExists(snapshot);
+                return;
+            }
+            var jobs = new JsonArray(pending.size());
+            for (var id : pending) {
+                var entry = entries.get(id);
+                jobs.add(AtomicFiles.objectOf("transfer", entry.transfer.json(), "phase", entry.phase));
+            }
+            AtomicFiles.atomicJson(snapshot, AtomicFiles.objectOf("schema", 1, "pending", jobs));
+        }
+    }
 }

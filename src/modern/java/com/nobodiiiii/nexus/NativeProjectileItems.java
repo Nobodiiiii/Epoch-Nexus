@@ -45,7 +45,7 @@ final class NativeProjectileItems {
     static void verify(Entity entity, CompoundTag expected) throws Exception {
         if (!(entity instanceof ThrownPotion potion)) throw new IOException("Expected a native thrown potion");
         ItemStack stack = potion.getItem();
-        CompoundTag savedItem = stack.save(new CompoundTag());
+        CompoundTag savedItem = ModernPlatform.save(stack);
         if (!isThrowableItem(savedItem)) throw new IOException("Native projectile has no usable potion");
         PotionItemTransfer.verify(stack);
         if (expected.contains("Item", Tag.TAG_COMPOUND)) {
@@ -55,7 +55,7 @@ final class NativeProjectileItems {
             // The native serializer omits the exact default splash item. The live getter
             // above proves that value, so the entity comparison can focus on other fields.
             expected.remove("Item");
-        } else if (stack.getItem()!=Items.SPLASH_POTION || stack.hasTag()) {
+        } else if (stack.getItem()!=Items.SPLASH_POTION || ModernPlatform.hasData(stack)) {
             throw new IOException("Native projectile changed its implicit potion item");
         }
     }

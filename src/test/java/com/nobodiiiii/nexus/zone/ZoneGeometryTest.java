@@ -50,6 +50,10 @@ public final class ZoneGeometryTest {
         ScissorRect full = scissor(inside), rect = scissor(camera);
         check(full != null && full.left == 0 && full.right == 800 && full.top == 0 && full.bottom == 600, "视锥被时区包含");
         check(rect != null && rect.left == 325 && rect.right == 475 && rect.top == 225 && rect.bottom == 375, "投影裁剪像素范围");
+        var edgeColumn = frame(box, -58, 8, -25, 0, 100);
+        check(scissor(edgeColumn) == null && peerArea(edgeColumn, false) != null
+            && visibleColumn(edgeColumn, new ChunkKey(0, 0)), "整列锚点离屏，探出的模型仍唤醒对端");
+        check(peerArea(frame(box, -62, 8, -25, 0, 100), false) == null, "整列可视外扩有限，不常驻隐藏绘制");
         check(scissor(frame(box, 8, 8, -32, 180, 100)) == null, "背向视锥");
         check(scissor(frame(box, 8, 8, -32, 0, 10)) == null, "远平面外");
         check(scissor(frame(box, -1, 8, -0.001, -10, 100)) != null, "穿近裁面的盒仍可见");
@@ -137,9 +141,33 @@ public final class ZoneGeometryTest {
 
         var prism = ZoneBounds.blockBox(6, 6, 6, 9, 7, 6);
         var camera = frame(prism, 8, 7, -26, 0, 100);
-        var crop = peerArea(camera, false);
+        var crop = scissor(camera);
         check(crop != null && crop.left == 381 && crop.right == 419 && crop.top == 290 && crop.bottom == 310,
             "用精确非正方体而非载体列计算裁区");
+        var expanded = peerArea(camera, false);
+        check(expanded != null && expanded.left < crop.left && expanded.right > crop.right
+            && expanded.top < crop.top && expanded.bottom > crop.bottom
+            && expanded == peerArea(camera, false) && crop == scissor(camera),
+            "模型视域独立缓存，不能覆盖地形投影");
+        var edge = frame(prism, -8, 7, -3, 0, 100);
+        check(scissor(edge) == null && peerArea(edge, false) != null
+            && visibleSection(edge, new ChunkKey(0, 0), 0) && !visibleSection(edge, new ChunkKey(0, 0), 16)
+            && !prism.ownsBlock(5, 7, 6), "只扩展已有区段的可见模型，不扩展方块归属");
+        check(peerArea(frame(prism, -13, 7, -3, 0, 100), false) == null
+            && peerArea(frame(ZoneBounds.emptyBox(0, 0, 0), 0, 0, 0, 0, 100), false) == null,
+            "完全离屏或无时区时不唤醒模型供应");
+        var lookingIn = frame(prism, 8, 7, 6.25, 0, .5f);
+        check(entirelySpecial(lookingIn) && peerArea(lookingIn, true) != null,
+            "逻辑视锥在盒内但主端模型仍可伸入时，保持反向供帧");
+        float near = .1f, far = 100;
+        var nativeView = new ZoneViewTransform(
+            new float[]{.75f,0,0,0, 0,1,0,0, 0,0,-(far+near)/(far-near),-1, 0,0,-2*far*near/(far-near),0},
+            new float[]{1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1}, new float[]{1,0,0, 0,1,0, 0,0,1});
+        var edgeCell = new CameraFramePacket(9, new Vec3(0, .5, 0), 180, 0, 0, 90, near, far, 800, 600, 0, 1, 4, 2,
+            ZoneBounds.blockBox(14, 0, -10, 14, 0, -10), nativeView);
+        var edgeClip = peerArea(edgeCell, false);
+        check(scissor(edgeCell) == null && edgeClip != null && edgeClip.right == 800 && edgeClip.left > 0
+            && edgeClip.top > 0 && edgeClip.bottom < 600, "原生投影只传输画面边缘越界区域，不退回整屏");
         var top = intersect(prism, new Vec3(8, 20, 6.5), new Vec3(0, -1, 0));
         var bottom = intersect(prism, new Vec3(8, 0, 6.5), new Vec3(0, 1, 0));
         check(top != null && bottom != null && top.enter == 12 && top.exit == 14 && bottom.enter == 6 && bottom.exit == 8,

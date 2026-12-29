@@ -69,7 +69,7 @@ public final class BookMetadata {
             if (signed && literal && tag.has("generation") && tag.integer("generation", 0) != 0)
                 throw unsupported("1.7.10 cannot maintain a copied book's generation");
             checkFilters(tag, originals.size());
-            if (!"1.18.2".equals(target) && !"1.20.1".equals(target)) archiveFilters(id, tag, originals);
+            if (!GameVersion.supports(target, GameVersion.Feature.FILTERED_BOOKS)) archiveFilters(id, tag, originals);
             if (literal && signed && tag.has("pages")) writePages(tag, projected);
             return tag.toString();
         } catch (IOException invalid) {

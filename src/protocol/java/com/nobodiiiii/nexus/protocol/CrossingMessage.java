@@ -9,7 +9,7 @@ public final class CrossingMessage {
     public static final int MAX_PAYLOAD_BYTES = 1024 * 1024;
 
     public enum Stage {
-        PREPARE(1), SOURCE_SEALED(2), TARGET_PREPARED(3), COMMITTED_DURABLE(4), TARGET_APPLIED(5), CANCEL(6);
+        PREPARE(1), SOURCE_SEALED(2), TARGET_PREPARED(3), COMMITTED(4), TARGET_APPLIED(5), CANCEL(6);
 
         final int code;
         Stage(int code) { this.code = code; }

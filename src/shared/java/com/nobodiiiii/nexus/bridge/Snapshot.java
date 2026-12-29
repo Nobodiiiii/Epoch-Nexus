@@ -136,7 +136,7 @@ public final class Snapshot {
         boolean settled="settled".equals(stage), immediate="immediate".equals(stage);
         if (stage!=null && !("pending".equals(stage) && delayed && death.ticks<20 && !death.removed
                 || settled && delayed && death.ticks>=20
-                || immediate && Arrays.asList("1.16.5","1.18.2","1.20.1").contains(version))
+                || immediate && Arrays.asList("1.16.5","1.18.2","1.20.1","1.21.1").contains(version))
                 || death.experienceDropped!=null && !settled && !immediate)
             throw new IOException("Invalid retained native pearl death experience stage");
     }

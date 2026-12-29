@@ -104,6 +104,9 @@ bool descriptor(const NgbDescV1 &desc) {
         || !desc.width || !desc.height || desc.width > 8192 || desc.height > 8192
         || !desc.slot_count || desc.slot_count > NGB_MAX_SLOTS || !desc.plane_count || desc.plane_count > NGB_MAX_PLANES
         || !desc.generation || !desc.adapter_luid) return false;
+    // SCENE owns an atomic opaque color/depth, packed transparency and solid backing set.
+    if (desc.lane == NGB_SCENE && (desc.plane_count != 4 || desc.format[0] != NGB_RGBA8
+        || desc.format[1] != NGB_R32F || desc.format[2] != NGB_RGBA8 || desc.format[3] != NGB_RGBA8)) return false;
     if (U64{desc.width} * desc.height * desc.slot_count * desc.plane_count * 4 > 512 * 1024 * 1024) return false;
     for (U32 i = 0; i < NGB_MAX_PLANES; ++i) {
         if (i < desc.plane_count ? desc.format[i] != NGB_RGBA8 && desc.format[i] != NGB_R32F : desc.format[i] != 0) return false;
@@ -188,12 +191,17 @@ bool share_texture(Plane &plane) {
     return hr >= 0;
 }
 
+U32 shared_flags(const Stream &stream) {
+    // NTHANDLE alone does not open a shared texture. Only WGL uses DXGI keys.
+    return MISC_NT | (stream.desc.backend == NGB_EXT ? MISC_SHARED : MISC_KEYED);
+}
+
 bool valid_texture(Stream &stream, const Plane &plane, U32 index) {
     TextureDesc desc{};
     com<void (*)(void *, TextureDesc *)>(plane.texture, TEXTURE_DESC)(plane.texture, &desc);
     return desc.width == stream.desc.width && desc.height == stream.desc.height && desc.mip == 1 && desc.layers == 1
         && desc.samples == 1 && desc.format == (stream.desc.format[index] == NGB_RGBA8 ? DX_RGBA8 : DX_R32F)
-        && (desc.misc & (MISC_NT | MISC_KEYED)) == (MISC_NT | MISC_KEYED);
+        && (desc.misc & (MISC_NT | MISC_SHARED | MISC_KEYED)) == shared_flags(stream);
 }
 
 bool make_fence(Stream &stream, void **out, Handle *handle) {
@@ -219,12 +227,21 @@ Hr signal(Stream &stream, void *fence, U64 value) {
     return hr;
 }
 
+bool valid_area(const NgbDescV1 &desc, const CopyArea &area) {
+    return area.left < area.right && area.right <= desc.width && area.top < area.bottom && area.bottom <= desc.height
+        && (area.planes == desc.plane_count || (desc.lane == NGB_SCENE && area.planes == 3));
+}
+
 void copy(Stream &stream, Slot &slot) {
     auto copy_region = com<void (*)(void *, void *, U32, U32, U32, U32, void *, U32, const void *)>(stream.context, COPY_REGION);
-    for (U32 i = 0; i < stream.desc.plane_count; ++i) {
+    // WGL exposes row zero at GL y=0. Match both GL blits, including odd crops.
+    auto &area = slot.area;
+    U32 y = stream.desc.height - area.bottom;
+    const U32 box[6] = {area.left, y, 0, area.right, stream.desc.height - area.top, 1};
+    for (U32 i = 0; i < area.planes; ++i) {
         auto &plane = slot.planes[i];
-        copy_region(stream.context, stream.writer ? plane.texture : plane.local, 0, 0, 0, 0,
-            stream.writer ? plane.local : plane.texture, 0, nullptr);
+        copy_region(stream.context, stream.writer ? plane.texture : plane.local, 0, area.left, y, 0,
+            stream.writer ? plane.local : plane.texture, 0, box);
         ++stream.stats.bridge_copies;
     }
 }
@@ -271,7 +288,7 @@ bool open_slot(Stream &stream, U32 index, const NgbShareV1 *share) {
                 stream.device, reinterpret_cast<Handle>(share->tex[index][i]), &TEXTURE2D, &plane.texture);
             if (hr < 0 || !valid_texture(stream, plane, i)) return false;
         }
-        if (query(plane.texture, KEYED_MUTEX, &plane.key) < 0) return false;
+        if (stream.desc.backend == NGB_WGL && query(plane.texture, KEYED_MUTEX, &plane.key) < 0) return false;
     }
     if (share) {
         if (!use_fence(stream, share->ready_fence[index], &slot.ready) || !use_fence(stream, share->release_fence[index], &slot.releasing))
@@ -412,7 +429,6 @@ int32_t collect_gl_fence(Stream &stream, Slot &slot) {
 int32_t complete_read(Stream &stream, Slot &slot, bool ext) {
     if (ext) {
         if (!ext_barrier(stream, slot, false, true, slot.cycle)) return fault(stream, stream.stats.last_hresult);
-        stream.gl.flush();
     } else {
         Hr hr = d3d_unlock(slot, 0);
         if (hr >= 0) hr = signal(stream, slot.releasing, slot.cycle);
@@ -422,6 +438,12 @@ int32_t complete_read(Stream &stream, Slot &slot, bool ext) {
     return NGB_OK;
 }
 
+void publish_slot(Stream &stream, Slot &slot) {
+    slot.published = slot.cycle;
+    slot.phase = PUBLISHED;
+    ++stream.stats.ready;
+}
+
 int32_t progress(Stream &stream, Slot &slot) {
     bool ext = stream.desc.backend == NGB_EXT;
     if (slot.phase == GL_WRITE || slot.phase == GL_READ) {
@@ -429,22 +451,17 @@ int32_t progress(Stream &stream, Slot &slot) {
         if (status != NGB_OK) return status;
         if (!ext && !wgl_unlock(stream, slot)) return fault(stream, -1);
         if (slot.phase == GL_READ) return complete_read(stream, slot, ext);
-        if (!slot.publish || stream.retired) {
-            Hr hr = d3d_unlock(slot, 0);
-            if (hr < 0) return fault(stream, hr);
+        // EXT reaches GL_WRITE only on cancellation or retirement.
+        if (ext || !slot.publish || stream.retired) {
             slot.phase = FREE;
             return NGB_OK;
         }
-        if (ext) {
-            if (!ext_barrier(stream, slot, true, true, slot.cycle)) return fault(stream, stream.stats.last_hresult);
-            stream.gl.flush();
-        } else {
-            status = try_key(stream, slot, 0);
-            if (status != NGB_OK) return status;
-            copy(stream, slot);
-            Hr hr = signal(stream, slot.ready, slot.cycle);
-            if (hr < 0) return fault(stream, hr);
-        }
+        // Only WGL needs a private GL texture followed by a D3D copy.
+        status = try_key(stream, slot, 0);
+        if (status != NGB_OK) return status;
+        copy(stream, slot);
+        Hr hr = signal(stream, slot.ready, slot.cycle);
+        if (hr < 0) return fault(stream, hr);
         slot.phase = COPY_WRITE;
     }
     if (slot.phase == COPY_WRITE) {
@@ -453,10 +470,8 @@ int32_t progress(Stream &stream, Slot &slot) {
         if (value < slot.cycle) return NGB_PENDING;
         Hr hr = d3d_unlock(slot, stream.retired ? 0 : 1);
         if (hr < 0) return fault(stream, hr);
-        slot.published = slot.cycle;
-        slot.phase = PUBLISHED;
-        ++stream.stats.ready;
-    } else if (slot.phase == COPY_READ && stream.retired) {
+        publish_slot(stream, slot);
+    } else if (slot.phase == DISCARD_READ || (slot.phase == COPY_READ && stream.retired)) {
         U64 value = completed(slot.local_fence);
         if (value == D3D_INVALID) return fault(stream, -1);
         if (value < slot.cycle) return NGB_PENDING;
@@ -465,8 +480,6 @@ int32_t progress(Stream &stream, Slot &slot) {
         U64 value = completed(slot.releasing);
         if (value == D3D_INVALID) return fault(stream, -1);
         if (value < slot.cycle) return NGB_PENDING;
-        Hr hr = d3d_unlock(slot, 0);
-        if (hr < 0) return fault(stream, hr);
         slot.phase = FREE;
     }
     return NGB_OK;
@@ -538,7 +551,7 @@ bool gl_core(Gl &gl) {
 
 Hr create_texture(Stream &stream, U32 plane, bool shared, void **out) {
     TextureDesc desc{stream.desc.width, stream.desc.height, 1, 1, stream.desc.format[plane] == NGB_RGBA8 ? DX_RGBA8 : DX_R32F,
-        1, 0, 0, 0x28, 0, shared ? MISC_NT | MISC_KEYED : 0};
+        1, 0, 0, 0x28, 0, shared ? shared_flags(stream) : 0};
     Hr status = com<Hr (*)(void *, const TextureDesc *, const void *, void **)>(stream.device, CREATE_TEXTURE)(
         stream.device, &desc, nullptr, out);
     if (status < 0) stream.stats.last_hresult = status;
@@ -632,11 +645,16 @@ int32_t ngb_open_consumer(const NgbDescV1 *desc, const NgbShareV1 *share, ngb_st
 }
 
 int32_t ngb_try_begin_write(ngb_stream id, U32 index, U64 cycle, NgbViewV1 *out) {
+    return begin_write(id, index, cycle, out, nullptr);
+}
+
+int32_t begin_write(ngb_stream id, U32 index, U64 cycle, NgbViewV1 *out, const CopyArea *area) {
     if (!v1(out)) return NGB_BAD_ABI;
     Locked lock(id);
     if (!lock.stream) return lock.error;
     auto &s = *lock.stream;
     if (!s.writer || index >= s.desc.slot_count || !cycle || !owner_context(s)) return lock.result(NGB_BAD_ARGUMENT);
+    if (area && !valid_area(s.desc, *area)) return lock.result(NGB_BAD_ARGUMENT);
     int32_t status = health(s);
     if (status < 0) return lock.result(status);
     auto &slot = s.slots[index];
@@ -648,17 +666,11 @@ int32_t ngb_try_begin_write(ngb_stream id, U32 index, U64 cycle, NgbViewV1 *out)
         if (released < slot.published) return lock.result(NGB_BUSY);
     }
     if (s.desc.backend == NGB_EXT) {
-        // The driver exposes GL_EXT_win32_keyed_mutex but GL release can fail
-        // after rendering. Hold the same NT texture's DXGI mutex through the
-        // GL semaphore signal and hand it off only once the fence completes.
-        status = try_key(s, slot, 0);
-        if (status != NGB_OK) return lock.result(status);
-        if (slot.published && !ext_barrier(s, slot, false, false, slot.published)) {
-            d3d_unlock(slot, 0);
+        if (slot.published && !ext_barrier(s, slot, false, false, slot.published))
             return lock.result(fault(s, s.stats.last_hresult));
-        }
     } else if (!wgl_lock(s, slot)) return lock.result(fault(s, -1));
     slot.cycle = cycle;
+    slot.area = area ? *area : CopyArea{0, 0, s.desc.width, s.desc.height, s.desc.plane_count};
     slot.phase = WRITING;
     view(s, slot, index, *out);
     return lock.result(NGB_OK);
@@ -673,15 +685,25 @@ int32_t ngb_end_write(ngb_stream id, U32 index, U64 cycle, U32 publish) {
     if (slot.phase != WRITING || slot.cycle != cycle) return lock.result(NGB_STALE);
     slot.publish = publish != 0;
     ++s.stats.submitted;
+    if (s.desc.backend == NGB_EXT && publish && !s.retired) {
+        if (!ext_barrier(s, slot, true, true, cycle)) return lock.result(fault(s, s.stats.last_hresult));
+        publish_slot(s, slot);
+        return lock.result(NGB_OK);
+    }
     return lock.result(start_gl_fence(s, slot, GL_WRITE));
 }
 
 int32_t ngb_try_begin_read(ngb_stream id, U32 index, U64 cycle, NgbViewV1 *out) {
+    return begin_read(id, index, cycle, out, false, nullptr);
+}
+
+int32_t begin_read(ngb_stream id, U32 index, U64 cycle, NgbViewV1 *out, bool announced, const CopyArea *area) {
     if (!v1(out)) return NGB_BAD_ABI;
     Locked lock(id);
     if (!lock.stream) return lock.error;
     auto &s = *lock.stream;
     if (s.writer || index >= s.desc.slot_count || !cycle || !owner_context(s)) return lock.result(NGB_BAD_ARGUMENT);
+    if (area && !valid_area(s.desc, *area)) return lock.result(NGB_BAD_ARGUMENT);
     int32_t status = health(s);
     if (status < 0) return lock.result(status);
     auto &slot = s.slots[index];
@@ -693,17 +715,20 @@ int32_t ngb_try_begin_read(ngb_stream id, U32 index, U64 cycle, NgbViewV1 *out) 
     } else {
         if (cycle <= slot.cycle) return lock.result(NGB_STALE);
         if (slot.phase != FREE) return lock.result(NGB_BUSY);
-        U64 ready = completed(slot.ready);
-        if (ready == D3D_INVALID) return lock.result(fault(s, -1));
-        if (ready != cycle) return lock.result(ready < cycle ? NGB_PENDING : NGB_STALE);
-        status = try_key(s, slot, 1);
-        if (status != NGB_OK) return lock.result(status);
+        // A speculative ABI probe cannot queue a wait for an unpublished
+        // (possibly cancelled) cycle. A validated notice follows GL submission.
+        if (!announced || s.desc.backend != NGB_EXT) {
+            U64 ready = completed(slot.ready);
+            if (ready == D3D_INVALID) return lock.result(fault(s, -1));
+            if (ready != cycle) return lock.result(ready < cycle ? NGB_PENDING : NGB_STALE);
+        }
         if (s.desc.backend == NGB_EXT) {
-            if (!ext_barrier(s, slot, true, false, cycle)) {
-                d3d_unlock(slot, 1);
+            if (!ext_barrier(s, slot, true, false, cycle))
                 return lock.result(fault(s, s.stats.last_hresult));
-            }
         } else {
+            status = try_key(s, slot, 1);
+            if (status != NGB_OK) return lock.result(status);
+            slot.area = area ? *area : CopyArea{0, 0, s.desc.width, s.desc.height, s.desc.plane_count};
             copy(s, slot);
             Hr hr = signal(s, slot.local_fence, cycle);
             if (hr < 0) return lock.result(fault(s, hr));
@@ -726,6 +751,7 @@ int32_t ngb_end_read(ngb_stream id, U32 index, U64 cycle) {
     auto &slot = s.slots[index];
     if (slot.phase != READING || slot.cycle != cycle) return lock.result(NGB_STALE);
     ++s.stats.consumed;
+    if (s.desc.backend == NGB_EXT) return lock.result(complete_read(s, slot, true));
     return lock.result(start_gl_fence(s, slot, GL_READ));
 }
 
@@ -737,13 +763,20 @@ int32_t ngb_ack_unread(ngb_stream id, U32 index, U64 cycle) {
     int32_t status = health(s);
     if (status < 0) return lock.result(status);
     auto &slot = s.slots[index];
+    if (slot.phase == COPY_READ && slot.cycle == cycle) {
+        // Keep the keyed mutex until progress() proves the private D3D copy finished.
+        slot.phase = DISCARD_READ;
+        return lock.result(NGB_OK);
+    }
     if (cycle <= slot.cycle) return lock.result(NGB_STALE);
     if (slot.phase != FREE) return lock.result(NGB_BUSY);
     U64 ready = completed(slot.ready);
     if (ready == D3D_INVALID) return lock.result(fault(s, -1));
     if (ready != cycle) return lock.result(ready < cycle ? NGB_PENDING : NGB_STALE);
-    status = try_key(s, slot, 1);
-    if (status != NGB_OK) return lock.result(status);
+    if (s.desc.backend == NGB_WGL) {
+        status = try_key(s, slot, 1);
+        if (status != NGB_OK) return lock.result(status);
+    }
     slot.cycle = cycle;
     return lock.result(complete_read(s, slot, false));
 }
@@ -797,6 +830,8 @@ int32_t ngb_close_gl(ngb_stream id) {
     check_device(s);
     if (!s.lost) for (U32 i = 0; i < s.desc.slot_count; ++i) {
         auto &slot = s.slots[i];
+        if (s.desc.backend == NGB_EXT && slot.phase == PUBLISHED && completed(slot.ready) < slot.published)
+            return lock.result(NGB_PENDING);
         if (slot.phase == WRITING || slot.phase == READING) {
             slot.publish = false;
             int32_t status = start_gl_fence(s, slot, slot.phase == WRITING ? GL_WRITE : GL_READ);

@@ -25,12 +25,12 @@ public final class ZoneHandoffCrashTest {
         beforeSeal();
         sealedWithoutCommit();
         interruptedAppend();
-        uncertainForce(JournalTables.FaultPoint.BEFORE_FORCE);
-        uncertainForce(JournalTables.FaultPoint.AFTER_FORCE);
+        rejectedCommit();
+        lostReceipt();
         failedPromotion();
         corruptCompleteRecord();
         foregroundHandoff();
-        System.out.println("PASS 7 prepared handoff fault scenarios with exclusive authority, CRC and durable snapshot checks");
+        System.out.println("PASS prepared handoff failure, lost receipt, deferred save, partial write retry, CRC and reopen");
     }
 
     private static void foregroundHandoff() throws Exception {
@@ -59,10 +59,10 @@ public final class ZoneHandoffCrashTest {
 
     private static void beforeSeal() throws Exception {
         try (var f = new ZonePreparedHandoffTest.Fixture()) {
-            long forces = f.db.database.appendForces;
+            long commits = f.db.database.commits;
             f.main.failFence = true;
             expectFailure(() -> f.cross(f.ticket(true, 1), 1));
-            check(f.main.writable() && !f.special.writable() && f.db.database.appendForces == forces,
+            check(f.main.writable() && !f.special.writable() && f.db.database.commits == commits,
                 "cancellation before sealing leaves the old writer and performs no commit");
             restart(f, "main", ZonePreparedHandoff.hash(f.state));
         }
@@ -84,27 +84,44 @@ public final class ZoneHandoffCrashTest {
 
     private static void interruptedAppend() throws Exception {
         try (var f = new ZonePreparedHandoffTest.Fixture()) {
-            long before = Files.size(f.root.resolve(WorldStore.DATABASE));
+            var ticket = f.ticket(true, 1);
+            var seal = f.seal(ticket, 7);
+            f.cross(ticket, 7);
             inject(f, JournalTables.FaultPoint.HALF_APPEND);
-            expectFailure(() -> f.cross(f.ticket(true, 1), 7));
-            check(Files.size(f.root.resolve(WorldStore.DATABASE)) == before && f.main.writable() && !f.special.writable(),
-                "short record is discarded during reopen before old authority can return");
+            try { f.db.checkpoint(); throw new AssertionError("short write was accepted"); }
+            catch (UncheckedIOException expected) {}
+            check(!f.main.writable() && f.special.writable() && !f.db.database.pending.isEmpty(),
+                "failed save retains the in-memory authority and pending rows");
+            restart(f, "main", ZonePreparedHandoff.hash(f.state));
+            f.db.checkpoint();
+            restart(f, f.scope, seal.snapshotHash());
+        }
+    }
+
+    private static void rejectedCommit() throws Exception {
+        try (var f = new ZonePreparedHandoffTest.Fixture()) {
+            inject(f, JournalTables.FaultPoint.BEFORE_COMMIT);
+            expectFailure(() -> f.cross(f.ticket(true, 1), 8));
+            check(f.main.writable() && !f.special.writable() && f.db.database.pending.isEmpty(),
+                "rejection before commit releases only the old writer");
             restart(f, "main", ZonePreparedHandoff.hash(f.state));
         }
     }
 
-    private static void uncertainForce(JournalTables.FaultPoint point) throws Exception {
+    private static void lostReceipt() throws Exception {
         try (var f = new ZonePreparedHandoffTest.Fixture()) {
             var ticket = f.ticket(true, 1);
             var seal = f.seal(ticket, 9);
-            inject(f, point);
+            inject(f, JournalTables.FaultPoint.AFTER_COMMIT);
             expectFailure(() -> f.cross(ticket, 9));
             check(!f.main.writable() && !f.special.writable() && f.handoff.authority() == null,
-                "an unanswered force must not release either route");
-            long forces = f.db.database.appendForces;
+                "a lost receipt must not release either route");
+            long commits = f.db.database.commits;
             var proof = new ZonePreparedHandoff.TargetPrepared(ticket, 9, seal.snapshotHash(), 1);
-            check(f.commit(seal, proof).matches(proof) && f.db.database.appendForces == forces,
-                "durable receipt replay must issue no second append or epoch");
+            check(f.commit(seal, proof).matches(proof) && f.db.database.commits == commits,
+                "receipt replay must issue no second commit or epoch");
+            restart(f, "main", ZonePreparedHandoff.hash(f.state));
+            f.db.checkpoint();
             restart(f, f.scope, seal.snapshotHash());
             f.handoff.retryInterrupted();
             f.handoff.retryInterrupted();
@@ -121,7 +138,8 @@ public final class ZoneHandoffCrashTest {
             expectFailure(() -> f.cross(ticket, 11));
             String expected = f.seal(ticket, 11).snapshotHash();
             check(!f.main.writable() && !f.special.writable() && number(f.status(), "playerEpoch") == 2,
-                "target application failure cannot undo a durable CAS");
+                "target application failure cannot undo a committed CAS");
+            f.db.checkpoint();
             restart(f, f.scope, expected);
             f.handoff.retryInterrupted();
             check(f.special.writable() && !f.main.writable() && f.special.promotions == 1
@@ -134,21 +152,15 @@ public final class ZoneHandoffCrashTest {
 
     private static void corruptCompleteRecord() throws Exception {
         try (var f = new ZonePreparedHandoffTest.Fixture()) {
-            f.db.database.fault = at -> {
-                if (at != JournalTables.FaultPoint.BEFORE_FORCE) return;
-                try (var file = FileChannel.open(f.root.resolve(WorldStore.DATABASE), StandardOpenOption.READ, StandardOpenOption.WRITE)) {
-                    long last = file.size() - 1;
-                    ByteBuffer value = ByteBuffer.allocate(1);
-                    check(file.read(value, last) == 1, "expected a complete record for corruption");
-                    value.put(0, (byte)(value.get(0) ^ 0x20)).flip();
-                    check(file.write(value, last) == 1, "inject CRC corruption");
-                    file.force(true);
-                }
-                throw new IOException("force outcome and tail integrity lost");
-            };
-            expectFailure(() -> f.cross(f.ticket(true, 1), 4));
-            check(!f.main.writable() && !f.special.writable() && f.handoff.authority() == null,
-                "bad CRC keeps both sides fenced instead of relying on in-memory rollback");
+            f.cross(f.ticket(true, 1), 4);
+            f.db.checkpoint();
+            try (var file = FileChannel.open(f.root.resolve(WorldStore.DATABASE), StandardOpenOption.READ, StandardOpenOption.WRITE)) {
+                long last = file.size() - 1;
+                ByteBuffer value = ByteBuffer.allocate(1);
+                check(file.read(value, last) == 1, "expected a complete record for corruption");
+                value.put(0, (byte)(value.get(0) ^ 0x20)).flip();
+                check(file.write(value, last) == 1, "inject CRC corruption");
+            }
             restart(f, "corrupt", "");
         }
     }
@@ -172,7 +184,7 @@ public final class ZoneHandoffCrashTest {
             child.destroyForcibly();
             throw new AssertionError("restarted test JVM did not inspect the journal");
         }
-        check(child.exitValue() == 0, "restarted JVM must recover the same durable owner and snapshot");
+        check(child.exitValue() == 0, "restarted JVM must recover the same saved owner and snapshot");
     }
 
     private static void inspect(Path root, String world, String player, String target, String digest) throws IOException {

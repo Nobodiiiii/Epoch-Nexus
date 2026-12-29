@@ -166,84 +166,86 @@ public final class ZoneProjectionLifecycleTest {
                 objectOf("zone", zone, "peer", true));
             settings.remove("columnNative");
             settings.addProperty("boxNative", main.toString());
-            channel = attach(host, hub, bus, endpoint, proof, session, settings, 6);
-            sendOpen(host, session, binding.worldId, channel, scope, name);
-            waitUntil(WorldAccess::zoneOpening, () -> tick(bus, true, false, ignored -> {}));
-            check(WorldAccess.zoneProjection().bounds.isBlockBox() && !WorldAccess.abortSpawnWait(bus), "box preload waits for native chunks");
-            String park = id();
-            var stop = address(session, channel);
-            stop.add("command", objectOf("id", park, "action", "zonepark", "sessionId", session, "worldId", binding.worldId, "zoneScope", scope));
-            host.call("sendCommand", stop, id());
-            waitUntil(() -> WorldAccess.abortSpawnWait(bus), () -> {});
-            tick(bus, true, true, ignored -> {});
-            tick(bus, true, false, ignored -> {});
-            expectPhase(host, session, channel, park, "PARKED");
-            check(WorldAccess.idle() && !WorldAccess.abortSpawnWait(bus), "park ends the interrupted box mount");
-            detach(host, hub, bus, session, channel);
+            try (var memory=com.nobodiiiii.nexus.box.LiveMount.host(main,box)) {
+                channel = attach(host, hub, bus, endpoint, proof, session, settings, 6);
+                sendOpen(host, session, binding.worldId, channel, scope, name);
+                waitUntil(WorldAccess::zoneOpening, () -> tick(bus, true, false, ignored -> {}));
+                check(WorldAccess.zoneProjection().bounds.isBlockBox() && !WorldAccess.abortSpawnWait(bus), "box preload waits for native chunks");
+                String park = id();
+                var stop = address(session, channel);
+                stop.add("command", objectOf("id", park, "action", "zonepark", "sessionId", session, "worldId", binding.worldId, "zoneScope", scope));
+                host.call("sendCommand", stop, id());
+                waitUntil(() -> WorldAccess.abortSpawnWait(bus), () -> {});
+                tick(bus, true, true, ignored -> {});
+                tick(bus, true, false, ignored -> {});
+                expectPhase(host, session, channel, park, "PARKED");
+                check(WorldAccess.idle() && !WorldAccess.abortSpawnWait(bus), "park ends the interrupted box mount");
+                detach(host, hub, bus, session, channel);
 
-            channel = attach(host, hub, bus, endpoint, proof, session, settings, 7);
-            sendOpen(host, session, binding.worldId, channel, scope, name);
-            waitUntil(WorldAccess::zoneOpening, () -> tick(bus, true, false, ignored -> {}));
-            var started = new java.util.concurrent.CountDownLatch(1);
-            var release = new java.util.concurrent.CountDownLatch(1);
-            var server = new Thread(() -> {
-                WorldAccess.nativeStarted();
-                started.countDown();
-                try { release.await(5, TimeUnit.SECONDS); }
-                catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); }
-            });
-            server.start();
-            try {
-                check(started.await(2, TimeUnit.SECONDS), "fixture server started");
-                deadline.setLong(null, System.nanoTime() - 1);
-                WorldAccess.checkOpeningTimeout(bus);
-                check(WorldAccess.closing() && bus.diagnostics.get("zoneOpeningTimeoutStack") instanceof List<?> trace
-                    && !trace.isEmpty(), "heartbeat detects a stuck server without render or server ticks");
-            } finally {
-                release.countDown();
-                server.join();
+                channel = attach(host, hub, bus, endpoint, proof, session, settings, 7);
+                sendOpen(host, session, binding.worldId, channel, scope, name);
+                waitUntil(WorldAccess::zoneOpening, () -> tick(bus, true, false, ignored -> {}));
+                var started = new java.util.concurrent.CountDownLatch(1);
+                var release = new java.util.concurrent.CountDownLatch(1);
+                var server = new Thread(() -> {
+                    WorldAccess.nativeStarted();
+                    started.countDown();
+                    try { release.await(5, TimeUnit.SECONDS); }
+                    catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); }
+                });
+                server.start();
+                try {
+                    check(started.await(2, TimeUnit.SECONDS), "fixture server started");
+                    deadline.setLong(null, System.nanoTime() - 1);
+                    WorldAccess.checkOpeningTimeout(bus);
+                    check(WorldAccess.closing() && bus.diagnostics.get("zoneOpeningTimeoutStack") instanceof List<?> trace
+                        && !trace.isEmpty(), "heartbeat detects a stuck server without render or server ticks");
+                } finally {
+                    release.countDown();
+                    server.join();
+                }
+                tick(bus, true, false, ignored -> {});
+                check(WorldAccess.idle() && WorldAccess.zoneProjection() == null, "timed out box closes after server shutdown");
+                detach(host, hub, bus, session, channel);
+
+                channel = attach(host, hub, bus, endpoint, proof, session, settings, 8);
+                sendOpen(host, session, binding.worldId, channel, scope, name);
+                waitUntil(WorldAccess::zoneOpening, () -> tick(bus, true, false, ignored -> {}));
+                WorldAccess.zoneReady(bus);
+                WorldAccess.activateZone();
+                WorldAccess.relayLost();
+                int[] attempts = {0};
+                Runnable close = () -> {
+                    if (++attempts[0] == 1) throw new IllegalStateException("fixture close failure");
+                };
+                for (int i = 0; i < 3; i++)
+                    WorldAccess.client(bus, false, false, true, ignored -> {}, close, () -> {}, () -> {});
+                check(attempts[0] == 2 && WorldAccess.closing(), "Retry a failed close without duplicating a successful request");
+                WorldAccess.nativeStopping();
+                WorldAccess.nativeStopped();
+                tick(bus, true, false, ignored -> {});
+                check(WorldAccess.idle() && !WorldAccess.localExit(), "A host disconnect drains without a voluntary exit");
+                var closedAt = WorldAccess.class.getDeclaredField("closedAt");
+                closedAt.setAccessible(true);
+                closedAt.setLong(null, System.nanoTime() - TimeUnit.SECONDS.toNanos(6));
+                check(WorldAccess.awaitingReleaseExpired(), "A stopped projection cannot remain attached to an unresponsive host forever");
+                detach(host, hub, bus, session, channel);
+
+                channel = attach(host, hub, bus, endpoint, proof, session, settings, 9);
+                check(!WorldAccess.awaitingReleaseExpired(), "An old teardown deadline cannot cancel the next standby");
+                sendOpen(host, session, binding.worldId, channel, scope, name);
+                waitUntil(WorldAccess::zoneOpening, () -> tick(bus, true, false, ignored -> {}));
+                WorldAccess.zoneReady(bus);
+                WorldAccess.activateZone();
+                WorldAccess.nativeStopping();
+                WorldAccess.nativeStopped();
+                tick(bus, true, false, ignored -> {});
+                check(WorldAccess.localExit() && WorldAccess.idle() && WorldAccess.zoneProjection() == null,
+                    "A voluntary exit returns to the menu even while the host is still alive");
+                check(status(host, session, channel).get("zoneLocalExit").getAsBoolean(),
+                    "The host can distinguish a voluntary exit before revoking the lease");
+                detach(host, hub, bus, session, channel);
             }
-            tick(bus, true, false, ignored -> {});
-            check(WorldAccess.idle() && WorldAccess.zoneProjection() == null, "timed out box closes after server shutdown");
-            detach(host, hub, bus, session, channel);
-
-            channel = attach(host, hub, bus, endpoint, proof, session, settings, 8);
-            sendOpen(host, session, binding.worldId, channel, scope, name);
-            waitUntil(WorldAccess::zoneOpening, () -> tick(bus, true, false, ignored -> {}));
-            WorldAccess.zoneReady(bus);
-            WorldAccess.activateZone();
-            WorldAccess.relayLost();
-            int[] attempts = {0};
-            Runnable close = () -> {
-                if (++attempts[0] == 1) throw new IllegalStateException("fixture close failure");
-            };
-            for (int i = 0; i < 3; i++)
-                WorldAccess.client(bus, false, false, true, ignored -> {}, close, () -> {}, () -> {});
-            check(attempts[0] == 2 && WorldAccess.closing(), "Retry a failed close without duplicating a successful request");
-            WorldAccess.nativeStopping();
-            WorldAccess.nativeStopped();
-            tick(bus, true, false, ignored -> {});
-            check(WorldAccess.idle() && !WorldAccess.localExit(), "A host disconnect drains without a voluntary exit");
-            var closedAt = WorldAccess.class.getDeclaredField("closedAt");
-            closedAt.setAccessible(true);
-            closedAt.setLong(null, System.nanoTime() - TimeUnit.SECONDS.toNanos(6));
-            check(WorldAccess.awaitingReleaseExpired(), "A stopped projection cannot remain attached to an unresponsive host forever");
-            detach(host, hub, bus, session, channel);
-
-            channel = attach(host, hub, bus, endpoint, proof, session, settings, 9);
-            check(!WorldAccess.awaitingReleaseExpired(), "An old teardown deadline cannot cancel the next standby");
-            sendOpen(host, session, binding.worldId, channel, scope, name);
-            waitUntil(WorldAccess::zoneOpening, () -> tick(bus, true, false, ignored -> {}));
-            WorldAccess.zoneReady(bus);
-            WorldAccess.activateZone();
-            WorldAccess.nativeStopping();
-            WorldAccess.nativeStopped();
-            tick(bus, true, false, ignored -> {});
-            check(WorldAccess.localExit() && WorldAccess.idle() && WorldAccess.zoneProjection() == null,
-                "A voluntary exit returns to the menu even while the host is still alive");
-            check(status(host, session, channel).get("zoneLocalExit").getAsBoolean(),
-                "The host can distinguish a voluntary exit before revoking the lease");
-            detach(host, hub, bus, session, channel);
         }
     }
 

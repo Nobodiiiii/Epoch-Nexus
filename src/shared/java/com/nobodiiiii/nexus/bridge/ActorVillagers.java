@@ -193,7 +193,7 @@ final class ActorVillagers {
     }
 
     private static boolean modern(String version) {
-        return "1.16.5".equals(version) || "1.18.2".equals(version) || "1.20.1".equals(version);
+        return GameVersion.supports(version, GameVersion.Feature.VILLAGER_DATA);
     }
 
     private static boolean integer(SnbtFields fields, String key, int minimum) throws IOException {

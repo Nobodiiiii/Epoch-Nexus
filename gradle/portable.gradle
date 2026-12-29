@@ -1,0 +1,153 @@
+apply from: '../gradle/packaging.gradle'
+
+java.toolchain.languageVersion = JavaLanguageVersion.of(8)
+def local = file(providers.gradleProperty('nexusLocalMaven')
+    .orElse(providers.environmentVariable('NEXUS_LOCAL_MAVEN')).orElse('../.minecraft/libraries').get())
+def launcherLibraries = repositories.maven { url = uri(local); metadataSources { artifact() } }
+repositories { mavenCentral() }
+// In offline mode ForgeGradle may have cached only the POM from a remote repository.
+// Bind the launcher-provided coordinates we actually have to their local artifacts.
+if (gradle.startParameter.offline && gameVersion in ['1.12.2','1.16.5'] && local.isDirectory()) {
+    def supplied = fileTree(local).matching {
+        include 'commons-codec/**', 'net/minecraft/launchwrapper/**', 'org/scala-lang*/**',
+            'lzma/**', 'java3d/**', 'com/mojang/**', 'oshi-project/**', 'com/ibm/icu/**',
+            'com/paulscode/**', 'org/lwjgl/lwjgl/**'
+    }.files.findAll { it.name.endsWith('.jar') && it.name == it.parentFile.parentFile.name + '-' + it.parentFile.name + '.jar' }
+    if (supplied) repositories.exclusiveContent {
+        forRepositories(launcherLibraries)
+        filter {
+            supplied.each { jar ->
+                def module = jar.parentFile.parentFile
+                includeVersion(local.toPath().relativize(module.parentFile.toPath()).join('.'), module.name, jar.parentFile.name)
+            }
+        }
+    }
+}
+
+configurations {
+    frameApi
+    oldestGson
+    commonGson
+    loweringTools
+}
+dependencies {
+    // Build API only. Never ship an LWJGL or override the game's runtime class path.
+    ['lwjgl', 'lwjgl-opengl'].each { api -> frameApi "org.lwjgl:${api}:3.3.1" }
+    oldestGson "com.google.code.gson:gson:${gameVersion == '1.12.2' ? '2.8.0' : '2.2.4'}"
+    commonGson 'com.google.code.gson:gson:2.10'
+    loweringTools 'org.ow2.asm:asm:9.7.1'
+    loweringTools 'org.ow2.asm:asm-commons:9.7.1'
+    loweringTools 'org.ow2.asm:asm-tree:9.7.1'
+}
+def jdk17 = javaToolchains.launcherFor { languageVersion = JavaLanguageVersion.of(17) }
+def jdk8 = javaToolchains.launcherFor { languageVersion = JavaLanguageVersion.of(8) }
+def compilePortable = { String name, Object sources, Object deps ->
+    tasks.register(name, JavaCompile) {
+        source sources
+        classpath = files(deps)
+        javaCompiler = javaToolchains.compilerFor { languageVersion = JavaLanguageVersion.of(17) }
+        destinationDirectory = layout.buildDirectory.dir('portable/' + name)
+        options.release = 17
+        options.compilerArgs.addAll(['-proc:none', '-XDstringConcat=inline'])
+    }
+}
+def tooling = compilePortable('compileLoweringTools', fileTree('../tools/legacy/src/main/java') { include '**/*.java' }, configurations.loweringTools)
+// Enforce strict compile-time acyclic layering for Java 8 portable artifacts as well:
+// protocol -> shared (pure world logic) -> session (pure logic session) -> render (no LWJGL) -> graphics (LWJGL/GPU)
+def portableProtocol = compilePortable('compilePortableProtocol', fileTree('../src/protocol/java') { include '**/*.java' }, files())
+def legacyCoreLogic = fileTree('../src/legacy-core/java') {
+    include '**/runtime/ProcessAccess.java', '**/compat/Java8.java', '**/PortableNbt.java'
+}
+def legacyCoreRender = fileTree('../src/legacy-core/java') {
+    include '**/*.java'
+    exclude '**/runtime/ProcessAccess.java', '**/compat/Java8.java', '**/PortableNbt.java'
+}
+def portableShared = compilePortable('compilePortableShared',
+    [fileTree('../src/shared/java') { include '**/*.java' }, legacyCoreLogic],
+    files(portableProtocol, configurations.commonGson))
+def portableSession = compilePortable('compilePortableSession',
+    fileTree('../src/session/java') { include '**/*.java' },
+    files(portableProtocol, portableShared, configurations.commonGson))
+def portableRender = compilePortable('compilePortableRender',
+    fileTree('../src/render/java') { include '**/*.java' },
+    files(portableProtocol, portableShared, portableSession, configurations.commonGson))
+def portableGraphics = compilePortable('compilePortableGraphics',
+    [fileTree('../src/graphics/java') { include '**/*.java' }, legacyCoreRender],
+    files(portableProtocol, portableShared, portableSession, portableRender, configurations.commonGson, configurations.frameApi))
+def portableLayers = [portableProtocol, portableShared, portableSession, portableRender, portableGraphics]
+def compile8 = tasks.register('portableJava8', JavaExec) {
+    dependsOn tooling, portableLayers
+    javaLauncher = jdk17
+    classpath = files(tooling, configurations.loweringTools)
+    mainClass = 'nexus.tooling.LegacyClasses'
+    inputs.files(portableLayers, configurations.oldestGson)
+    inputs.property('java8', jdk8.map { it.metadata.javaRuntimeVersion })
+    def dest = layout.buildDirectory.dir('portable/classes8')
+    outputs.dir dest
+    doFirst {
+        delete dest.get().asFile
+        def lowerArgs = [jdk8.get().metadata.installationPath.asFile, configurations.oldestGson.singleFile, dest.get().asFile]
+        portableLayers.each { lowerArgs.add(it.get().destinationDirectory.get().asFile) }
+        args lowerArgs
+    }
+}
+
+sourceSets.main.compileClasspath += files(compile8)
+sourceSets.main.runtimeClasspath += files(compile8)
+tasks.named('compileJava') { dependsOn compile8 }
+def buildInfo = tasks.register('legacyBuildInfo') {
+    inputs.property 'release', project.version
+    def generated = layout.buildDirectory.dir('generated/legacyVersion')
+    outputs.dir generated
+    doLast {
+        File file = generated.get().file('com/nobodiiiii/nexus/LegacyBuild.java').asFile
+        file.parentFile.mkdirs()
+        file.setText("package com.nobodiiiii.nexus;\nfinal class LegacyBuild { static final String RELEASE = \"${project.version}\"; }\n", 'UTF-8')
+    }
+}
+sourceSets.main.java.srcDir buildInfo
+
+tasks.named('jar', Jar) { from compile8 }
+tasks.named('assemble') { dependsOn 'reobfJar' }
+
+tasks.register('nexusAudit')
+
+// Verify the lowered runtime and the two Java 8 specific entry points. The shared suite runs once on the JVM 17 outputs.
+if (gameVersion == '1.12.2') {
+    def testCompile = compilePortable('compilePortableChecks',
+        [file('../src/test/java/com/nobodiiiii/nexus/bridge/TestFiles.java'),
+         fileTree('../src/audit/portable/java') { include '**/*.java' },
+         fileTree('../src/audit/session/java') { include '**/*.java' }],
+        files(portableLayers, configurations.commonGson, configurations.frameApi))
+    testCompile.configure { dependsOn portableLayers }
+    def dest = layout.buildDirectory.dir('portable/checks8')
+    def linked = tasks.register('linkPortableChecks', JavaExec) {
+        dependsOn tooling, portableLayers, testCompile
+        javaLauncher = jdk17
+        classpath = files(tooling, configurations.loweringTools)
+        mainClass = 'nexus.tooling.LegacyClasses'
+        inputs.files(portableLayers, testCompile, configurations.oldestGson)
+        outputs.dir dest
+        doFirst {
+            delete dest.get().asFile
+            def checkArgs = [jdk8.get().metadata.installationPath.asFile, configurations.oldestGson.singleFile, dest.get().asFile]
+            portableLayers.each { checkArgs.add(it.get().destinationDirectory.get().asFile) }
+            checkArgs.add(testCompile.get().destinationDirectory.get().asFile)
+            args checkArgs
+        }
+    }
+    def runner = { spec ->
+        spec.javaLauncher = jdk8
+        spec.mainClass = 'com.nobodiiiii.nexus.PortableAudit'
+        spec.classpath = files(dest, configurations.oldestGson, configurations.frameApi, file('../src/shared/resources'),
+            providers.gradleProperty('nexusGpuBridgeDir').orElse('../build/native/gpu-bridge/package'))
+        spec.workingDir = projectDir.parentFile
+        spec.jvmArgs '-ea', '-Xverify:all', '-Dfile.encoding=UTF-8'
+        spec.args dest.get().asFile, layout.buildDirectory.dir('portable/instance').get().asFile
+    }
+    def portableAudit = tasks.register('portableAudit', JavaExec) {
+        dependsOn linked
+        runner(delegate)
+    }
+    tasks.named('nexusAudit').configure { dependsOn portableAudit }
+}

@@ -16,7 +16,7 @@ public final class CampfirePayloads {
     }
 
     static boolean supported(String version) {
-        return "1.16.5".equals(version) || "1.18.2".equals(version) || "1.20.1".equals(version);
+        return GameVersion.supports(version, GameVersion.Feature.CAMPFIRES);
     }
 
     static boolean projectSource(SnbtFields tag, String source, String target) throws IOException {

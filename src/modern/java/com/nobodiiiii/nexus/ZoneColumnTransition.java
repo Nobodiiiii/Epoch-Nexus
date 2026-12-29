@@ -13,7 +13,6 @@ import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.level.block.BedBlock;
 import net.minecraft.world.level.block.ChestBlock;
-import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.piston.MovingPistonBlock;
 import net.minecraft.world.level.block.piston.PistonBaseBlock;
 import net.minecraft.world.level.block.piston.PistonHeadBlock;
@@ -64,6 +63,7 @@ final class ZoneColumnTransition {
             boolean inside = owns(column, entity);
             if (entity.getSelfAndPassengers().anyMatch(node -> inside != owns(column, node)))
                 throw new IOException("载具和乘客分处时区边界两侧 " + entity.getUUID());
+            if (inside) entity.getSelfAndPassengers().forEach(ModernTerrain::mark);
         }
     }
 
@@ -90,9 +90,7 @@ final class ZoneColumnTransition {
                     double distanceToPlayer = player.distanceToSqr(x + 0.5, y, z + 0.5);
                     if (distanceToPlayer >= distance) continue;
                     var base = new BlockPos(x, y - 1, z);
-                    var floor = level.getBlockState(base);
-                    if (!floor.isFaceSturdy(level, base, Direction.UP) || floor.is(Blocks.MAGMA_BLOCK)
-                        || floor.is(Blocks.CAMPFIRE) || floor.is(Blocks.SOUL_CAMPFIRE) || floor.is(Blocks.CACTUS)) continue;
+                    if (!safeSupport(level, player, base)) continue;
                     var box = player.getDimensions(net.minecraft.world.entity.Pose.STANDING).makeBoundingBox(x + 0.5, y, z + 0.5);
                     if (!level.getWorldBorder().isWithinBounds(box) || !level.noCollision(player, box) || level.containsAnyLiquid(box)) continue;
                     safest = position(level, x + 0.5, y, z + 0.5);
@@ -169,12 +167,18 @@ final class ZoneColumnTransition {
         var feet = new BlockPos((int) Math.floor(x), (int) Math.floor(y), (int) Math.floor(z));
         var base = feet.below();
         if (bounds.ownsBlock(base.getX(), base.getY(), base.getZ()) || !level.hasChunkAt(base)) return false;
+        return safeSupport(level, player, base) && level.getWorldBorder().isWithinBounds(box)
+            && level.noCollision(player, box) && !level.containsAnyLiquid(box);
+    }
+
+    private static boolean safeSupport(ServerLevel level, ServerPlayer player, BlockPos base) {
         var floor = level.getBlockState(base);
-        if (!floor.isFaceSturdy(level, base, Direction.UP) || floor.is(Blocks.MAGMA_BLOCK) || floor.is(Blocks.CAMPFIRE)
-            || floor.is(Blocks.SOUL_CAMPFIRE) || floor.is(Blocks.CACTUS)) return false;
-        return level.getWorldBorder().isWithinBounds(box) && level.noCollision(player, box) && !level.containsAnyLiquid(box)
-            && !level.getBlockState(feet).is(net.minecraft.tags.BlockTags.FIRE) && !level.getBlockState(feet).is(Blocks.POWDER_SNOW)
-            && !level.getBlockState(feet).is(Blocks.SWEET_BERRY_BUSH);
+        var type = player.getType();
+        if (!floor.isFaceSturdy(level, base, Direction.UP) || type.isBlockDangerous(floor)) return false;
+        var feet = level.getBlockState(base.above());
+        var head = level.getBlockState(base.above(2));
+        return !type.isBlockDangerous(feet) && !type.isBlockDangerous(head)
+            && !feet.is(ForgeWorldAdapter.INVALID_SPAWN) && !head.is(ForgeWorldAdapter.INVALID_SPAWN);
     }
 
     private static JsonObject position(ServerLevel level, double x, double y, double z) {
@@ -224,7 +228,8 @@ final class ZoneColumnTransition {
             }
         }
         for (Entity root : roots)
-            root.getSelfAndPassengers().filter(entity -> !(entity instanceof Player)).toList().forEach(Entity::discard);
+            if (!ModernTerrain.retained(root))
+                root.getSelfAndPassengers().filter(entity -> !(entity instanceof Player)).toList().forEach(Entity::discard);
     }
 
     static void relight(ServerLevel level, LevelChunk column) throws Exception {

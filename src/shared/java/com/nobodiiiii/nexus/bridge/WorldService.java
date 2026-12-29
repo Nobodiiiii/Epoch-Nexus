@@ -30,6 +30,15 @@ public final class WorldService {
         this.terrain = route == null ? null : new LoopbackHub.TerrainReader(route);
     }
 
+    // Windows launchers can supply an 8.3 path for an instance opened through its long path.
+    // A single native world must have a single journal, including during first mount and reopen.
+    private static Path localKey(Path root) {
+        Path key = root.toAbsolutePath().normalize();
+        if (SERVICES.containsKey(key)) return key;
+        try { return key.toRealPath(); }
+        catch (IOException missing) { return key; }
+    }
+
     public static synchronized WorldService open(Path root, String world) {
         Path key = root.toAbsolutePath().normalize();
         var route = AutoRuntime.remote(key, world);
@@ -39,7 +48,7 @@ public final class WorldService {
             if (remoteService == null || remoteService.route != route) remoteService = new WorldService(key, world, route);
             return remoteService;
         }
-        WorldService service = SERVICES.computeIfAbsent(key, ignored -> new WorldService(key, world, null));
+        WorldService service = SERVICES.computeIfAbsent(localKey(key), local -> new WorldService(local, world, null));
         if (!service.world.equals(world)) throw new IllegalArgumentException("Mismatched world identity");
         return service;
     }
@@ -63,7 +72,7 @@ public final class WorldService {
 
     public static void release(Path root) {
         WorldService service;
-        synchronized (WorldService.class) { service = SERVICES.remove(root.toAbsolutePath().normalize()); }
+        synchronized (WorldService.class) { service = SERVICES.remove(localKey(root)); }
         if (service == null) return;
         synchronized (service) {
             service.sealed = true;

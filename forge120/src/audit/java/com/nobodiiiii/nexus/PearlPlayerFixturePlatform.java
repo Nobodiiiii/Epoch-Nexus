@@ -122,6 +122,9 @@ final class PearlPlayerFixturePlatform {
         private TestServer() { super(null,null,null,null,null,null,null,null); }
         @Override public TextFilter createTextFilterForPlayer(ServerPlayer player) { return TextFilter.DUMMY; }
         @Override public DedicatedPlayerList getPlayerList() { return players; }
+        @Override public net.minecraft.world.level.storage.loot.LootDataManager getLootData() {
+            return new net.minecraft.world.level.storage.loot.LootDataManager();
+        }
         @Override public ServerScoreboard getScoreboard() { return board; }
         @Override public net.minecraft.world.item.crafting.RecipeManager getRecipeManager() {
             return new net.minecraft.world.item.crafting.RecipeManager();

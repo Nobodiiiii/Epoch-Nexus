@@ -1,6 +1,7 @@
 package com.nobodiiiii.nexus.runtime;
 
 import com.google.gson.*;
+import com.nobodiiiii.nexus.Features;
 import java.io.*;
 import java.net.*;
 import java.nio.charset.StandardCharsets;
@@ -12,40 +13,38 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 import com.nobodiiiii.nexus.zone.ZoneProtocol;
+import com.nobodiiiii.nexus.bridge.GameVersion;
 
 import static com.nobodiiiii.nexus.runtime.WorldJson.*;
 
 public final class LoopbackHub implements AutoCloseable {
-    public static final int PROTOCOL = 3, HANDSHAKE_BYTES = 4096, MAX_CONNECTIONS = 32;
+    // Decoupled session logic and render frame control channels require matching peers.
+    public static final int PROTOCOL = 24, HANDSHAKE_BYTES = 4096, MAX_CONNECTIONS = 32;
     public static final int PAYLOAD_BYTES = 40 * 1024 * 1024;
-    private static final int REGISTER = 1, RPC = 2, HANDOFF = 4, FRAME_CONTROL = 5, TERRAIN_RPC = 6, LEAVE = 7;
+    private static final int REGISTER = 1, RPC = 2, HANDOFF = 4, FRAME_CONTROL = 5, TERRAIN_RPC = 6, LEAVE = 7, BOX = 8, ENVIRONMENT = 9, SESSION_CONTROL = 10;
+    private static final int CAPABILITIES = 11, MOUNT = 12, VISUALS = 13;
     private static final Set<String> TERRAIN_READS = Set.of("read", "revision", "revisions", "revisionChanges", "discarded", "zoneRootRead");
-    private static final int FRAME_CONTROL_BYTES = 24 * 1024;
     public static final long PRESENCE_GRACE_NS = TimeUnit.SECONDS.toNanos(12);
     private static final SecureRandom RANDOM = new SecureRandom();
 
     public enum Status { MENU, WORLD, HIDDEN }
 
-    public record Instance(String id, String version, String label, Status status) {
+    public record Instance(String id, String version, String label, Status status, String loader) {
+        public Instance(String id, String version, String label, Status status) {
+            this(id, version, label, status, GameVersion.loaders(version).get(0));
+        }
+
         public Instance {
-            if (!id.matches("[A-Za-z0-9_.-]{1,128}") || !Set.of("1.18.2", "1.20.1").contains(version)
-                || label.isBlank() || label.length() > 128 || label.chars().anyMatch(Character::isISOControl))
+            if (!id.matches("[A-Za-z0-9_.-]{1,128}") || !GameVersion.runnable(version)
+                || !GameVersion.loaders(version).contains(loader) || label.isBlank() || label.length() > 128 || label.chars().anyMatch(Character::isISOControl))
                 throw new IllegalArgumentException("Invalid local instance");
         }
     }
 
     public record Peer(int pid, long started, UUID process) {
-        static final Peer LOCAL = new Peer(Math.toIntExact(ProcessHandle.current().pid()),
-            ProcessHandle.current().info().startInstant().orElseThrow().toEpochMilli(), ZoneHandoffControl.PROCESS);
+        static final Peer LOCAL = new Peer(ProcessAccess.pid(), ProcessAccess.started(), ZoneHandoffControl.PROCESS);
 
-        public boolean live() {
-            if (pid <= 0 || started <= 0) return false;
-            var peer = ProcessHandle.of(pid);
-            if (peer.isEmpty() || !peer.get().isAlive()) return false;
-            var info = peer.get().info();
-            return info.startInstant().map(time -> time.toEpochMilli() == started).orElse(false)
-                && info.user().isPresent() && info.user().equals(ProcessHandle.current().info().user());
-        }
+        public boolean live() { return ProcessAccess.watch(pid, started) != null; }
 
         public boolean matchesGpu(int reportedPid, long fileTime) {
             return pid == reportedPid && fileTime / 10_000L - 11644473600000L == started;
@@ -71,6 +70,21 @@ public final class LoopbackHub implements AutoCloseable {
 
     private volatile HandoffHandler handoff;
     private volatile FrameControlHandler frameControl;
+    private volatile FrameControlHandler sessionControl;
+    private volatile BoxHandler box;
+    private volatile BoxHandler environment, visuals;
+    private volatile BoxHandler capabilities;
+    private volatile BoxHandler mount;
+
+    @FunctionalInterface public interface BoxHandler {
+        void connect(Lease lease, ZoneBoxLink link) throws IOException;
+    }
+
+    public void box(BoxHandler handler) { box = handler; }
+    public void environment(BoxHandler handler) { environment = handler; }
+    public void visuals(BoxHandler handler) { visuals = handler; }
+    public void capabilities(BoxHandler handler) { capabilities = handler; }
+    public void mount(BoxHandler handler) { mount = handler; }
 
     @FunctionalInterface
     public interface FrameControlHandler {
@@ -86,6 +100,7 @@ public final class LoopbackHub implements AutoCloseable {
 
     public void handoff(HandoffHandler handler) { handoff = handler; }
     public void frameControl(FrameControlHandler handler) { frameControl = handler; }
+    public void sessionControl(FrameControlHandler handler) { sessionControl = handler; }
 
     private record Presence(Instance info, byte[] proof, Peer peer, long lastSeen) {}
     private record AccessCheck(Presence target, JsonObject request, CompletableFuture<Boolean> result) {}
@@ -285,7 +300,8 @@ public final class LoopbackHub implements AutoCloseable {
             int protocol = in.readUnsignedByte(), type = in.readUnsignedByte();
             if (protocol != PROTOCOL) return;
             Lease selected = approved;
-            if (type != REGISTER && type != LEAVE && type != FRAME_CONTROL && type != HANDOFF && type != RPC && type != TERRAIN_RPC)
+            if (type != REGISTER && type != LEAVE && type != FRAME_CONTROL && type != SESSION_CONTROL && type != HANDOFF && type != RPC
+                    && type != TERRAIN_RPC && type != BOX && type != ENVIRONMENT && type != CAPABILITIES && type != MOUNT && type != VISUALS)
                 return;
             Lease expected = type == REGISTER ? null : selected;
             byte[] channelKey = type == REGISTER ? auth.key : selected == null ? null : selected.token;
@@ -307,20 +323,38 @@ public final class LoopbackHub implements AutoCloseable {
                 if (approved != lease) return;
                 synchronized (connections) { authenticated.put(socket, lease); }
             }
-            if (type == FRAME_CONTROL) {
-                FrameControlHandler handler = frameControl;
+            if (type == BOX || type == ENVIRONMENT || type == CAPABILITIES || type==MOUNT || type==VISUALS) {
+                var receiver = type == BOX ? box : type == CAPABILITIES ? capabilities
+                    : type==MOUNT ? mount : type==VISUALS ? visuals : environment;
+                if (receiver == null || !binaryGrant(lease, type)
+                    || number(hello, "boxWire", 0) != ZoneBoxLink.VERSION) return;
+                try (var link = new ZoneBoxLink(socket, in, out, string(lease.settings, "scope"),
+                    type==CAPABILITIES ? hostArbitrates(lease) : null,type==MOUNT,() -> approved==lease)) {
+                    if (type == CAPABILITIES) {
+                        link.memory = CapabilityMemory.offer(socket, in, out, number(hello, "methods", -1), deadline);
+                        if (approved != lease) return;
+                    }
+                    receiver.connect(lease, link);
+                    out.writeByte(PROTOCOL);
+                    out.flush();
+                    socket.setSoTimeout(0);
+                    link.read();
+                }
+            } else if (type == FRAME_CONTROL || type == SESSION_CONTROL) {
+                FrameControlHandler handler = type == SESSION_CONTROL ? sessionControl : frameControl;
                 if (handler == null) return;
                 out.writeByte(PROTOCOL);
                 out.flush();
                 socket.setSoTimeout(0);
-                try (var link = new FrameControl(socket, in, out, lease)) {
+                String name = type == SESSION_CONTROL ? "Epoch Nexus session control writer" : "Epoch Nexus frame control writer";
+                try (var link = new FrameControl(socket, in, out, lease, name, this)) {
                     handler.connect(lease, link);
                 }
             } else if (type == HANDOFF) {
                 HandoffHandler handler = handoff;
                 if (handler == null || number(hello, "preparedHandoff", 0) != ZoneProtocol.PREPARED_HANDOFF
                     || number(lease.settings, "preparedHandoff", 0) != ZoneProtocol.PREPARED_HANDOFF) return;
-                try (var link = new ZoneHandoffControl.Link(socket, in, out)) {
+                try (var link = new ZoneHandoffControl.Link(socket, in, out, () -> approved==lease)) {
                     var receiver = handler.connect(lease, remote.process(), link);
                     out.writeByte(PROTOCOL);
                     out.flush();
@@ -361,6 +395,11 @@ public final class LoopbackHub implements AutoCloseable {
     }
 
     private void register(Socket socket, DataInputStream in, DataOutputStream out, JsonObject hello, Peer peer) throws IOException {
+        if (!Features.PROFILE.equals(string(hello, "features"))) {
+            String message = "Nexus 功能开关不一致，请让两个实例使用相同的 features.json 并重启。";
+            write(out, object("featureError", message), HANDSHAKE_BYTES - 4);
+            return;
+        }
         AccessCheck probe;
         JsonObject reply;
         synchronized (this) {
@@ -383,11 +422,12 @@ public final class LoopbackHub implements AutoCloseable {
     private synchronized JsonObject register(JsonObject hello, Peer peer) throws IOException {
         expire();
         Instance info = new Instance(string(hello, "instance"), string(hello, "version"), string(hello, "label"),
-            Status.valueOf(string(hello, "status")));
+            Status.valueOf(string(hello, "status")), string(hello, "loader"));
         byte[] proof = parseKey(string(hello, "proof"));
         Presence previous = instances.get(info.id);
         if (version.equals(info.version) || previous != null && (!previous.peer.equals(peer)
-                || !MessageDigest.isEqual(previous.proof, proof) || !previous.info.version.equals(info.version))
+                || !MessageDigest.isEqual(previous.proof, proof) || !previous.info.version.equals(info.version)
+                || !previous.info.loader.equals(info.loader))
             || previous == null && instances.size() >= MAX_CONNECTIONS) return new JsonObject();
         instances.put(info.id, new Presence(info, proof, peer, System.nanoTime()));
         return approved != null && approved.instance.equals(info.id) ? grant(approved) : new JsonObject();
@@ -418,8 +458,9 @@ public final class LoopbackHub implements AutoCloseable {
             byte[] key = RelayAuth.readKey(socket.getPort());
             var host = RelayAuth.client(socket, in, out, REGISTER, key, null);
             write(out, object("instance", instance.id, "version", instance.version, "label", instance.label,
-                "status", instance.status.name(), "proof", HexFormat.of().formatHex(proof)), HANDSHAKE_BYTES - 6);
+                "status", instance.status.name(), "loader", instance.loader, "features", Features.PROFILE, "proof", HexFormat.of().formatHex(proof)), HANDSHAKE_BYTES - 6);
             JsonObject reply = read(socket, in, HANDSHAKE_BYTES - 4, System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(1500)).getAsJsonObject();
+            if (reply.has("featureError")) throw new IOException(string(reply, "featureError"));
             if (reply.has("check")) {
                 boolean ok = false;
                 try {
@@ -487,7 +528,8 @@ public final class LoopbackHub implements AutoCloseable {
         private JsonObject identity() { return object("instance", lease.instance, "session", lease.session); }
 
         JsonElement call(String operation, JsonObject arguments, String id) throws IOException {
-            return call(operation, arguments, id, System.nanoTime() + TimeUnit.SECONDS.toNanos(15));
+            long seconds = operation.equals("zonePanelAction") ? 155 : 15;
+            return call(operation, arguments, id, System.nanoTime() + TimeUnit.SECONDS.toNanos(seconds));
         }
 
         JsonElement call(String operation, JsonObject arguments, String id, long deadline) throws IOException {
@@ -582,6 +624,70 @@ public final class LoopbackHub implements AutoCloseable {
         }
     }
 
+    public static ZoneBoxLink openBox(Lease lease) throws IOException {
+        return openBinary(lease, BOX);
+    }
+
+    public static ZoneBoxLink openEnvironment(Lease lease) throws IOException {
+        return openBinary(lease, ENVIRONMENT);
+    }
+
+    /** Physical separation reserves both reader and writer capacity even with a full page queue. */
+    public static ZoneBoxLink openVisuals(Lease lease) throws IOException { return openBinary(lease,VISUALS); }
+
+    public static ZoneBoxLink openCapabilities(Lease lease) throws IOException {
+        return openBinary(lease,CAPABILITIES);
+    }
+
+    public static ZoneBoxLink openMount(Lease lease) throws IOException { return openBinary(lease,MOUNT); }
+
+    private static boolean binaryGrant(Lease lease, int type) {
+        if (type==MOUNT) return lease.settings.has("scope") && lease.settings.has("boxNative")
+            && number(lease.settings,"boxWire",0)==ZoneBoxLink.VERSION;
+        if (type==CAPABILITIES && !lease.settings.has("scope")) return false;
+        if (type == ENVIRONMENT || type == VISUALS) return lease.settings.has("scope")
+            && (lease.settings.has("columnNative") || lease.settings.has("boxNative"));
+        return (lease.settings.has("boxNative") || lease.settings.has("columnNative") && lease.settings.has("resourceHost"))
+            && number(lease.settings, "boxWire", 0) == ZoneBoxLink.VERSION;
+    }
+
+    private static ZoneBoxLink openBinary(Lease lease, int type) throws IOException {
+        if (!binaryGrant(lease, type)) throw new IOException("Missing native projection grant");
+        Socket socket = connect();
+        try {
+            var in = new DataInputStream(new BufferedInputStream(socket.getInputStream()));
+            var out = new DataOutputStream(new BufferedOutputStream(socket.getOutputStream()));
+            RelayAuth.client(socket, in, out, type, lease.token, lease.peer);
+            var hello = object("instance", lease.instance, "session", lease.session, "boxWire", ZoneBoxLink.VERSION);
+            if (type == CAPABILITIES) hello.addProperty("methods", CapabilityMemory.preference());
+            write(out, hello, HANDSHAKE_BYTES - 6);
+            out.flush();
+            var link = new ZoneBoxLink(socket, in, out, string(lease.settings, "scope"),
+                type==CAPABILITIES ? !hostArbitrates(lease) : null,type==MOUNT);
+            try {
+                long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(1500);
+                if (type == CAPABILITIES) link.memory = CapabilityMemory.join(socket, in, out, lease.peer, deadline);
+                if (readBytes(socket, in, 1, deadline)[0] != PROTOCOL)
+                    throw new IOException("Box relay rejected the authenticated session");
+                socket.setSoTimeout(0);
+                link.start();
+                return link;
+            } catch (IOException | RuntimeException | Error failure) {
+                link.close();
+                throw failure;
+            }
+        } catch (IOException | RuntimeException failed) {
+            socket.close();
+            throw failed;
+        }
+    }
+
+    // Both ends read the same authenticated grant. Only the lane's two complementary
+    // roles and serial parity depend on the election, never world or player authority.
+    private static boolean hostArbitrates(Lease lease) {
+        return !lease.settings.has("hostArbitrates") || lease.settings.get("hostArbitrates").getAsBoolean();
+    }
+
     public static HandoffPeer openHandoff(Lease lease) throws IOException {
         Socket socket = connect();
         try {
@@ -594,7 +700,7 @@ public final class LoopbackHub implements AutoCloseable {
             if (in.readUnsignedByte() != PROTOCOL)
                 throw new IOException("Handoff control rejected the authenticated session");
             socket.setSoTimeout(0);
-            return new HandoffPeer(lease.peer.process, new ZoneHandoffControl.Link(socket, in, out));
+            return new HandoffPeer(lease.peer.process, new ZoneHandoffControl.Link(socket, in, out,null));
         } catch (IOException | RuntimeException failed) {
             socket.close();
             throw failed;
@@ -610,16 +716,21 @@ public final class LoopbackHub implements AutoCloseable {
         private final AtomicBoolean dirty = new AtomicBoolean();
 
         private final Lease lease;
+        private final String threadName;
+        private final LoopbackHub hub;
+        private volatile boolean closed;
         public Lease lease() { return lease; }
 
-        private FrameControl(Socket socket, DataInputStream in, DataOutputStream out, Lease lease) {
+        private FrameControl(Socket socket, DataInputStream in, DataOutputStream out, Lease lease, String threadName, LoopbackHub hub) {
+            this.hub = hub;
             this.lease = lease;
             this.socket = socket;
             this.in = in;
             this.out = out;
+            this.threadName = threadName;
         }
 
-        public boolean open() { return !socket.isClosed(); }
+        public boolean open() { return !closed && (hub==null || hub.approved==lease); }
 
         public void signal() {
             if (dirty.compareAndSet(false, true)) changed.release();
@@ -627,16 +738,12 @@ public final class LoopbackHub implements AutoCloseable {
 
         /** Runs the reader until disconnect. Only the independent writer evaluates the snapshot. */
         public void read(Supplier<JsonObject> snapshot, Consumer<JsonObject> receiver) throws IOException {
-            var writer = daemon(() -> send(snapshot), "Epoch Nexus frame control writer");
+            var writer = daemon(() -> send(snapshot), threadName);
             signal();
             writer.start();
             try {
                 while (open()) {
-                    int length = in.readInt();
-                    if (length < 2 || length > FRAME_CONTROL_BYTES) throw new IOException("Frame control exceeds byte budget");
-                    var bytes = in.readNBytes(length);
-                    if (bytes.length != length) throw new EOFException();
-                    receiver.accept(JsonParser.parseString(new String(bytes, StandardCharsets.UTF_8)).getAsJsonObject());
+                    receiver.accept(FrameControlPacket.read(in));
                 }
             } finally {
                 close();
@@ -652,7 +759,7 @@ public final class LoopbackHub implements AutoCloseable {
                     dirty.set(false);
                     var latest = snapshot.get();
                     if (latest.equals(previous)) continue;
-                    write(out, latest, FRAME_CONTROL_BYTES);
+                    FrameControlPacket.write(out, latest);
                     previous = latest;
                 }
             } catch (IOException | InterruptedException | RuntimeException failed) {
@@ -661,22 +768,31 @@ public final class LoopbackHub implements AutoCloseable {
         }
 
         @Override public void close() {
+            closed=true;
             try { socket.close(); } catch (IOException ignored) {}
             signal();
         }
     }
 
     public static FrameControl openFrameControl(Lease lease) throws IOException {
+        return openControl(lease, FRAME_CONTROL, "Epoch Nexus frame control writer", "Frame control rejected the authenticated session");
+    }
+
+    public static FrameControl openSessionControl(Lease lease) throws IOException {
+        return openControl(lease, SESSION_CONTROL, "Epoch Nexus session control writer", "Session control rejected the authenticated session");
+    }
+
+    private static FrameControl openControl(Lease lease, int type, String threadName, String rejected) throws IOException {
         Socket socket = connect();
         try {
             var in = new DataInputStream(new BufferedInputStream(socket.getInputStream()));
             var out = new DataOutputStream(new BufferedOutputStream(socket.getOutputStream()));
-            RelayAuth.client(socket, in, out, FRAME_CONTROL, lease.token, lease.peer);
+            RelayAuth.client(socket, in, out, type, lease.token, lease.peer);
             write(out, object("instance", lease.instance, "session", lease.session), HANDSHAKE_BYTES - 6);
             if (in.readUnsignedByte() != PROTOCOL)
-                throw new IOException("Frame control rejected the authenticated session");
+                throw new IOException(rejected);
             socket.setSoTimeout(0);
-            return new FrameControl(socket, in, out, lease);
+            return new FrameControl(socket, in, out, lease, threadName, null);
         } catch (IOException | RuntimeException failed) {
             socket.close();
             throw failed;

@@ -75,16 +75,23 @@ public final class ChestItemsTest {
         CompoundTag source=tile.saveWithFullMetadata();
         source.putInt("Marker",17);
         ListTag inventory=new ListTag();
-        inventory.add(item(UNAVAILABLE,1,4));
+        CompoundTag part=item(UNAVAILABLE,1,4);
+        part.putInt("NexusItemLimit",16);
+        inventory.add(part);
         source.put("Items",inventory);
         TerrainTransfer.readPayload(tile,source,id->false,null);
-        check(tile.items.get(1).getItem()==Nexus.UNAVAILABLE_ITEM.get() && tile.marker==17,"Generic tile lost its item or root marker");
+        check(tile.items.get(1).getItem()==Nexus.UNAVAILABLE_ITEM.get() && tile.items.get(1).getMaxStackSize()==16
+                && tile.marker==17,"Generic tile lost its item, stack limit or root marker");
         ItemStack split=tile.items.get(1).split(2);
         tile.items.set(2,split);
         ListTag restored=TerrainTransfer.capturePayload(tile).getList("Items",10);
         check(restored.size()==2 && restored.getCompound(1).getString("id").equals(UNAVAILABLE)
-                && restored.getCompound(1).getByte("Slot")==2 && restored.getCompound(1).getByte("Count")==2,
+                && restored.getCompound(1).getByte("Slot")==2 && restored.getCompound(1).getByte("Count")==2
+                && restored.getCompound(0).getInt("NexusItemLimit")==16 && restored.getCompound(1).getInt("NexusItemLimit")==16,
                 "Generic tile restored the old slot or count");
+        tile.items.set(3,new ItemStack(Items.EGG,3));
+        check(TerrainTransfer.capturePayload(tile).getList("Items",10).getCompound(2).getInt("NexusItemLimit")==16,
+                "Native item limit was missing from a container capture");
         inventory.clear();inventory.add(item(UNAVAILABLE,8,1));source.put("Items",inventory);
         try {
             TerrainTransfer.readPayload(tile,source,id->false,null);

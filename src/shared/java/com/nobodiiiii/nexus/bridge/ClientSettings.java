@@ -22,7 +22,7 @@ public final class ClientSettings {
     public String lang;
     public Boolean forceUnicodeFont;
     public Integer guiScale, maxFps, renderDistance, particles, renderClouds, graphicsMode, ao;
-    public Double fov, gamma;
+    public Double fov, fovEffectScale, gamma;
     public Boolean enableVsync, bobView, entityShadows;
     public Double mouseSensitivity;
     public Boolean invertYMouse, autoJump, touchscreen;
@@ -97,6 +97,7 @@ public final class ClientSettings {
         attackIndicator = clampInteger(attackIndicator, 0, 2);
         chatVisibility = clampInteger(chatVisibility, 0, 2);
         fov = clampDecimal(fov, 30, 110);
+        fovEffectScale = clampDecimal(fovEffectScale, 0, 1);
         gamma = clampDecimal(gamma, 0, 1);
         mouseSensitivity = clampDecimal(mouseSensitivity, 0, 1);
         chatOpacity = clampDecimal(chatOpacity, 0, 1);
@@ -122,6 +123,7 @@ public final class ClientSettings {
     public void mergeFromPrior(ClientSettings prior, String currentVersion) {
         if (prior == null) return;
         if (legacyGraphics(currentVersion)) {
+            if (fovEffectScale == null) fovEffectScale = prior.fovEffectScale;
             if (prior.guiScale != null && guiScale != null && guiScale == clampGuiScale(prior.guiScale, currentVersion))
                 guiScale = prior.guiScale;
             if (sameToggle(graphicsMode, prior.graphicsMode)) graphicsMode = prior.graphicsMode;
@@ -142,14 +144,10 @@ public final class ClientSettings {
                     && renderDistance == clampRenderDistance(prior.renderDistance, currentVersion))
                 renderDistance = prior.renderDistance;
         }
-        if ("1.20.1".equals(currentVersion)) {
+        if ("1.20.1".equals(currentVersion) || "1.21.1".equals(currentVersion)) {
             if (sameToggle(ao, prior.ao)) ao = prior.ao;
             if (fov != null && prior.fov != null && fov == (double) Math.round(prior.fov)) fov = prior.fov;
             if (heldItemTooltips == null) heldItemTooltips = prior.heldItemTooltips;
-        }
-        if (Boolean.getBoolean("nexus.fixedView")) {
-            if (prior.fov != null) fov = prior.fov;
-            if (prior.bobView != null) bobView = prior.bobView;
         }
     }
 
@@ -281,7 +279,7 @@ public final class ClientSettings {
                 writeAtomic(file, settings);
                 remember(settings);
             } catch (IOException failure) {
-                System.err.println("[Epoch Nexus] Cannot write client settings: " + failure);
+                NexusLog.ERROR.log("Cannot write client settings: " + failure);
             }
         }
     }

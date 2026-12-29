@@ -51,7 +51,6 @@ public final class AtomicFiles {
             try (var file = java.nio.channels.FileChannel.open(temp, java.nio.file.StandardOpenOption.WRITE)) {
                 var bytes = java.nio.ByteBuffer.wrap(data);
                 while (bytes.hasRemaining()) file.write(bytes);
-                file.force(true);
             }
             for (int attempt = 0; ; attempt++) {
                 try {

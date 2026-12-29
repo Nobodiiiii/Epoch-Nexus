@@ -1,5 +1,7 @@
 package com.nobodiiiii.nexus.runtime;
 
+import com.nobodiiiii.nexus.bridge.GameVersion;
+
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonNull;
@@ -18,7 +20,6 @@ import static com.nobodiiiii.nexus.zone.ZoneProtocol.MAIN;
 
 /** 区块列会话的写权栅栏和生命周期。 */
 final class WorldZones {
-    private static final Set<String> VERSIONS = Set.of("1.20.1", "1.18.2");
     private static final Set<String> WHOLE_WORLD = Set.of("transfer", "restore", "warmTerrain", "handoff");
     private static final Set<String> QUERIES = Set.of("zoneStatus", "zoneScope", "zonePlayerStatus", "zoneRoot", "zoneRootRead");
     private static final Set<String> MUTATIONS = Set.of("zoneCreate", "zoneActivate", "zoneArmActivation", "zoneCancelActivation",
@@ -170,7 +171,7 @@ final class WorldZones {
 
     static void requireProtocol(JsonObject args) {
         if (!jsonInteger(get(args, "zoneProtocol")) || number(args, "zoneProtocol") != ZoneProtocol.VERSION)
-            throw new Conflict("此世界的时区需要 Epoch Nexus 协议 7");
+            throw new Conflict("此世界的时区需要 Epoch Nexus 协议 " + ZoneProtocol.VERSION);
     }
 
     static String requireUuid(String candidate) {
@@ -256,8 +257,7 @@ final class WorldZones {
     }
 
     static boolean nativeSection(String version, int section) {
-        boolean tall = version.equals("1.18.2") || version.equals("1.20.1");
-        return section >= (tall ? -4 : 0) && section < (tall ? 20 : 16);
+        return GameVersion.height(version).includes(section);
     }
 
     private static JsonObject lifecycle(JournalTables db, String op, JsonObject args, State current) {
@@ -266,7 +266,7 @@ final class WorldZones {
         if (op.equals("zoneCreate")) {
             int x = integer(args, "chunkX"), z = integer(args, "chunkZ");
             String target = string(args, "targetInstanceId"), version = string(args, "targetVersion"), fingerprint = string(args, "profileFingerprint");
-            if (target.isBlank() || target.equals(current.owner()) || !VERSIONS.contains(version) || fingerprint.isBlank()
+            if (target.isBlank() || target.equals(current.owner()) || !GameVersion.supports(version, GameVersion.Feature.COLUMNS) || fingerprint.isBlank()
                 || !OVERWORLD.equals(string(args, "dimension", OVERWORLD)))
                 throw new IllegalArgumentException("时区只支持主世界单列，且目标实例与配置指纹必须有效");
             if (db.row("SELECT 1 FROM zones WHERE state<>'ARCHIVED'") != null)
@@ -326,7 +326,8 @@ final class WorldZones {
         if (!op.equals("zoneAbortCreate")) {
             String saved = root(db, scope, epoch, current.head(), key);
             if (op.equals("zoneActivate")) {
-                String dormant = Set.of("1.20.1", "1.18.2").contains(row.string(5)) ? null : saved;
+                var height = GameVersion.height(row.string(5));
+                String dormant = height.minY() <= ZoneBounds.MIN_BOX_Y && height.maxY() >= ZoneBounds.MAX_BOX_Y ? null : saved;
                 db.update("UPDATE zones SET sealed_root=?,dormant_height_root=? WHERE zone_id=?", saved, dormant, id);
             }
             if (!op.equals("zoneBeginUnlock")) {
@@ -347,7 +348,7 @@ final class WorldZones {
         boolean append = op.equals("zoneAppendColumn");
         boolean undo = op.equals("zoneUndoAppend");
         if (!(append || undo ? "ACTIVE" : "UNLOCKING").equals(scope.state)
-            || !Set.of("1.20.1", "1.18.2").contains(version)
+            || !GameVersion.supports(version, GameVersion.Feature.COLUMNS)
             || !fingerprint.equals(string(args, "profileFingerprint", "")))
             throw new Conflict("时区状态、目标版本或配置已变化");
         if (db.row("SELECT 1 FROM player_sessions WHERE phase<>'READY' LIMIT 1") != null)

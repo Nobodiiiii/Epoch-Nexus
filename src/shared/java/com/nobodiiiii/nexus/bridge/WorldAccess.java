@@ -26,7 +26,8 @@ public final class WorldAccess {
     private static volatile ZoneMountSpec projection;
     private static AutoCloseable openingStorage;
     private static volatile Boolean playerOwner;
-    private static volatile boolean boundaryBlocked;
+    private enum Boundary { OPEN, SAVING, BLOCKED }
+    private static volatile Boundary boundary = Boundary.OPEN;
 
     private WorldAccess() {}
 
@@ -63,17 +64,26 @@ public final class WorldAccess {
         if (server != null) {
             var trace = java.util.Arrays.stream(server.getStackTrace()).limit(48).map(StackTraceElement::toString).toList();
             bus.diagnostics.put("zoneOpeningTimeoutStack", trace);
-            System.out.println("[Epoch Nexus] 后台实例加载时区超时，服务端线程\n" + String.join("\n", trace));
+            NexusLog.ERROR.log("后台实例加载时区超时，服务端线程\n" + String.join("\n", trace));
         }
         bus.heartbeat();
     }
     public static ZoneMountSpec zoneProjection() { return projection; }
-    public static boolean zoneObserver() { return playerOwner == null ? projection != null : !playerOwner; }
+    public static boolean zoneObserver() {
+        Boolean owner = playerOwner;
+        return owner == null ? projection != null : !owner;
+    }
     public static boolean zonePlayerAttached() { return playerOwner != null; }
     public static void zonePlayerOwner(boolean owner) { playerOwner = owner; }
     public static void clearZonePlayerOwner() { playerOwner = null; }
-    public static boolean zoneBoundaryBlocked() { return boundaryBlocked; }
-    public static void zoneBoundaryBlocked(boolean blocked) { boundaryBlocked = blocked; }
+    public static boolean zoneBoundaryBlocked() { return boundary != Boundary.OPEN; }
+    public static boolean zoneRenderBlocked() { return boundary == Boundary.BLOCKED; }
+    public static void zoneBoundaryBlocked(boolean blocked) { zoneBoundaryBlocked(blocked, false); }
+
+    // Publish the cause atomically. Only a live save fence permits read-only presentation.
+    public static void zoneBoundaryBlocked(boolean blocked, boolean saving) {
+        boundary = blocked ? Boundary.BLOCKED : saving ? Boundary.SAVING : Boundary.OPEN;
+    }
 
     public static void requireNative() {
         if (idle() || closing()) throw new IllegalStateException("No active Epoch Nexus zone projection");
@@ -100,8 +110,11 @@ public final class WorldAccess {
 
     public static synchronized void nativeStopped() {
         playerOwner = null;
-        boundaryBlocked = false;
-        if (projection != null && !closing()) fail("原生时区服务端已停止");
+        boundary = Boundary.OPEN;
+        if (projection != null && !closing()) {
+            if (localExit) role = Role.CLOSING;
+            else fail("原生时区服务端已停止");
+        }
     }
 
     public static synchronized void fail(String detail) {
@@ -228,7 +241,7 @@ public final class WorldAccess {
         nativeThread = null;
         nativeDraining = false;
         playerOwner = null;
-        boundaryBlocked = false;
+        boundary = Boundary.OPEN;
         closeRequested = false;
         announced = true;
         closedAt = System.nanoTime();
@@ -238,7 +251,12 @@ public final class WorldAccess {
         mountId = parkId = failure = "";
         if (!detail.isEmpty()) {
             bus.diagnostics.put("zoneProjectionError", detail);
+            // A retry clears the active failure. Keep the original reason in the game log.
+            NexusLog.ERROR.log("原生客端退出世界 mount="+opened+" localExit="+localExit+" "+detail);
             bus.status(opened, "ERROR", detail);
+        } else if (localExit) {
+            // Publish before restore withdraws the lease, even if the last heartbeat never ran.
+            bus.status("", "WORLD_LEFT", "Native zone world closed locally");
         }
         if (!parked.isEmpty()) bus.status(parked, "PARKED", "Native zone projection closed");
     }
@@ -284,6 +302,9 @@ public final class WorldAccess {
         Path authority = Path.of(System.getProperty("nexus.ipcAuthority")).toAbsolutePath().normalize();
         if (grant.settings().has("boxNative")) {
             var local = com.nobodiiiii.nexus.runtime.ZoneAccess.mainBinding(grant.settings().get("boxNative").getAsString(), world, authority.toString());
+            if (com.nobodiiiii.nexus.box.LiveMount.find(Path.of(local.sourceWorld),
+                    java.util.UUID.fromString(command.zoneScope.substring(5)))==null)
+                throw new IOException("客端尚未确认原生挂载的内存修订");
             var spec = ZoneMountSpec.box(local, command.zoneScope, command.scopeEpoch, System.getProperty("nexus.instanceId", ""), version);
             startOpening(bus, command, spec, spec.save.toString(), open);
             return;

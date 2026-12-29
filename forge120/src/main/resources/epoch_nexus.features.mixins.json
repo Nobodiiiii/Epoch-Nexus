@@ -1,0 +1,8 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "com.nobodiiiii.nexus.mixin.terrain",
+  "plugin": "com.nobodiiiii.nexus.boot.FeatureHooks",
+  "compatibilityLevel": "JAVA_17",
+  "client": ["HardnessMixin"]
+}

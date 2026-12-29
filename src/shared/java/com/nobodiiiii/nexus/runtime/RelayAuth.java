@@ -37,7 +37,7 @@ final class RelayAuth implements AutoCloseable {
     }
 
     private static UserPrincipal account() throws IOException {
-        String user = ProcessHandle.current().info().user().orElseThrow(() -> new IOException("Missing relay user"));
+        String user = ProcessAccess.account();
         return FileSystems.getDefault().getUserPrincipalLookupService().lookupPrincipalByName(user);
     }
 

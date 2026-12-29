@@ -97,7 +97,7 @@ public final class DragonFightTransfer {
             mounted.pending = null;
             mounted.observed = durable;
         }
-        System.err.println("[Epoch Nexus] End fight switched to native recovery: " + reason);
+        NexusLog.WARNING.log("End fight switched to native recovery: " + reason);
     }
 
     public static synchronized void remember(Object server, DragonFightState live) throws IOException {

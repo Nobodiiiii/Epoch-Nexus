@@ -12,7 +12,7 @@ public final class ExperienceOrbPayload {
     public static final String IMPACT_ORB = "NexusExperienceBottleOrb";
     private static final List<String> TRACKING = Arrays.asList("Tick","SearchCursor","Target");
     private static final List<String> NATIVE_FIELDS = Arrays.asList("Health","Age","Value","Count");
-    private static final List<String> VERSIONS = Arrays.asList("1.7.10", "1.12.2", "1.16.5", "1.18.2", "1.20.1");
+    private static final List<String> VERSIONS = GameVersion.CODECS;
 
     private ExperienceOrbPayload() {}
 
@@ -93,5 +93,5 @@ public final class ExperienceOrbPayload {
         carry.remove(targetKey);
     }
 
-    private static boolean grouped(String version) { return "1.18.2".equals(version) || "1.20.1".equals(version); }
+    private static boolean grouped(String version) { return GameVersion.supports(version, GameVersion.Feature.GROUPED_XP); }
 }

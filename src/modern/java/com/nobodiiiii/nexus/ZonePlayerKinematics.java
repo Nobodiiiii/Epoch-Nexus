@@ -50,10 +50,14 @@ final class ZonePlayerKinematics {
 
     static void restoreLocal(LocalPlayer player, ZonePlayerMotion state, Options options) {
         restore(player, state);
-        try { Client.CROUCHING.setBoolean(player, Pose.CROUCHING.name().equals(state.pose)); }
-        catch (IllegalAccessException failure) { throw new IllegalStateException("无法恢复原生潜行姿态", failure); }
+        crouching(player,Pose.CROUCHING.name().equals(state.pose));
         // LocalPlayer reads the previous input before calling KeyboardInput.tick for the first time.
         primeInput(player.input, options);
+    }
+
+    static void crouching(LocalPlayer player, boolean value) {
+        try { Client.CROUCHING.setBoolean(player,value); }
+        catch (IllegalAccessException failure) { throw new IllegalStateException("无法恢复原生潜行姿态", failure); }
     }
 
     private static final class Client {

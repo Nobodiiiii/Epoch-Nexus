@@ -36,6 +36,18 @@ public final class ZoneMountSpec {
         this.bounds = bounds;
     }
 
+    /** Only the leased native peer may replace the empty projection generator. */
+    public boolean nativeTerrain(String version) {
+        var lease=AutoRuntime.remote();
+        if (lease==null) return false;
+        var settings=lease.settings();
+        return settings.has("boxNative") && settings.has("boxVersion") && settings.has("hostVersion")
+            && GameVersion.terrainPair(settings.get("hostVersion").getAsString(),version)
+            && version.equals(settings.get("boxVersion").getAsString())
+            && scope.equals(settings.get("scope").getAsString())
+            && worldId.equals(settings.get("worldId").getAsString());
+    }
+
     public WorldBinding bindingFor(Path world) throws IOException {
         if (!save.equals(world) || !worldId.equals(binding.worldId)
                 || AutoRuntime.remote(Path.of(binding.authority), worldId) == null)
@@ -71,9 +83,8 @@ public final class ZoneMountSpec {
                     || (zone.has("mountChunkX") ? zone.get("mountChunkX").getAsInt() : x) != identity.get("chunkX").getAsInt()
                     || (zone.has("mountChunkZ") ? zone.get("mountChunkZ").getAsInt() : z) != identity.get("chunkZ").getAsInt())
                     throw new IOException("时区投影的边界、配置或写权代次已变化");
-                boolean tall = version.equals("1.18.2") || version.equals("1.20.1");
                 return new ZoneMountSpec(save, scope, binding, instance, epoch, dimension, x, z,
-                    ZoneBounds.registered(zone, tall ? -64 : 0, tall ? 320 : 256));
+                    ZoneBounds.registered(zone));
             }
             throw new IOException("共享存档中没有所选时区");
         } catch (RuntimeException malformed) { throw new IOException("时区投影标记格式无效", malformed); }

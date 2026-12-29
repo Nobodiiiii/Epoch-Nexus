@@ -241,7 +241,8 @@ public final class MapWorldData {
             case "1.12.2": return 51;
             case "1.16.5": return 58;
             case "1.18.2":
-            case "1.20.1": return 61;
+            case "1.20.1":
+            case "1.21.1": return 61;
             default: throw new IOException("Unknown map version " + version);
         }
     }

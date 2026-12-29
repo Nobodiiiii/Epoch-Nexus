@@ -1,0 +1,41 @@
+// Keep loader-specific descriptors and the few distinct hooks next to the adapter.
+// The packaged coremod and the bytecode audit always consume the same generated file.
+def hooksSource = file('../src/modern/coremods/nexus_zones.js')
+def platformHooks = file('src/main/coremods/platform.js')
+def hookBindings = file('src/main/coremods/bindings.properties')
+def officialNames = file('src/main/coremods/official.properties')
+def forgeHooks = file('../src/modern/forge/coremods/forge.js')
+def hooksOutput = layout.buildDirectory.dir('generated/nexusHooks')
+def generateHooks = tasks.register('generateZoneHooks') {
+    inputs.files hooksSource, platformHooks, hookBindings
+    if (officialNames.isFile()) inputs.file officialNames
+    else inputs.file forgeHooks
+    outputs.dir hooksOutput
+    doLast {
+        def names = new Properties()
+        hookBindings.withReader('UTF-8') { names.load(it) }
+        def platform = platformHooks.getText('UTF-8').stripIndent().trim()
+        if (!officialNames.isFile()) platform += '\n' + forgeHooks.getText('UTF-8').trim()
+        def source = hooksSource.getText('UTF-8').replace('// @platform@',platform)
+        if (officialNames.isFile()) {
+            def aliases = new Properties()
+            officialNames.withReader('UTF-8') { aliases.load(it) }
+            source = source.replace('net.minecraftforge.coremod.api.ASMAPI', 'net.neoforged.coremod.api.ASMAPI')
+            source = source.replaceAll(/\b[mf]_\d+_/) { key ->
+                if (!aliases[key]) throw new GradleException("Missing official name for ${key}")
+                aliases[key]
+            }
+        }
+        names.each { key, value ->
+            String token = "@${key}@"
+            if (!source.contains(token)) throw new GradleException("Unused zone binding ${key}")
+            source = source.replace(token,value)
+        }
+        if (source =~ /@[a-zA-Z0-9_]+@/) throw new GradleException("Missing zone binding in ${hookBindings}")
+        File target = hooksOutput.get().file('coremods/nexus_zones.js').asFile
+        target.parentFile.mkdirs()
+        target.setText(source,'UTF-8')
+    }
+}
+sourceSets.main.resources.srcDir generateHooks
+

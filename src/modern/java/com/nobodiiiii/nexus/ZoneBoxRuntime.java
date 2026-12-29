@@ -1,13 +1,16 @@
 package com.nobodiiiii.nexus;
 
+import com.nobodiiiii.nexus.box.BoxLifecycle;
+import com.nobodiiiii.nexus.box.BoxProjection;
+import com.nobodiiiii.nexus.box.BlockBoxMounts;
+
 import com.google.gson.JsonObject;
 import com.nobodiiiii.nexus.box.BlockBoxManifest;
-import com.nobodiiiii.nexus.box.BlockBoxMigrator;
 import com.nobodiiiii.nexus.box.BlockBoxWorldStore;
 import com.nobodiiiii.nexus.bridge.BridgeFiles;
 import com.nobodiiiii.nexus.bridge.WorldAccess;
 import com.nobodiiiii.nexus.bridge.WorldService;
-import com.nobodiiiii.nexus.runtime.AtomicFiles;
+import com.nobodiiiii.nexus.runtime.ZoneHandoffControl;
 import com.nobodiiiii.nexus.zone.ZoneProtocol;
 import com.nobodiiiii.nexus.zone.ZoneBounds;
 import net.minecraft.server.MinecraftServer;
@@ -43,93 +46,67 @@ final class ZoneBoxRuntime {
             if (!box.mainInstanceId().equals(System.getProperty("nexus.instanceId")) || box.scopeEpoch() != cmd.scopeEpoch)
                 throw new IOException("主世界方块盒身份不匹配");
             if (BlockBoxWorldStore.session(level) == null || BlockBoxWorldStore.session(level).archived()) {
-                prepareArea(level, player, box.bounds(), box.bounds());
-                StreamingWorld.flush(level);
-                server.saveEverything(false, true, true);
-                BlockBoxWorldStore.prepare(root, id, false);
-                StreamingWorld.detachStreamingForBox(server);
-                // A previously unlocked column can still have a player session without a box store.
-                ZoneObserverSession.stopped(server);
-                BlockBoxWorldStore.openNative(level);
+                ZoneTicketManager.requireWorldFences();
+                if (!box.bounds().terrain().empty()) prepareArea(level, player, box.bounds().terrain(), box.bounds().playerSpace());
+                if (box.bounds().empty() && !BlockBoxWorldStore.nativeSave(server)) {
+                    BlockBoxWorldStore.attachInventory(level, root, box);
+                    ZoneObserverSession.stopped(server);
+                } else {
+                    BlockBoxMounts.prepare(root, id, false);
+                    StreamingWorld.detachStreamingForBox(server);
+                    // A previously unlocked column can still have a player session without a box store.
+                    ZoneObserverSession.stopped(server);
+                    BlockBoxWorldStore.openNative(level);
+                }
             }
-            WorldAccess.zoneBoundaryBlocked(true);
         }
         var box = BlockBoxWorldStore.session(level);
-        if (box == null || !ZoneProtocol.scope(box.manifest().zoneId()).equals(cmd.zoneScope) || box.manifest().scopeEpoch() != cmd.scopeEpoch)
-            throw new IOException("本机没有匹配的方块盒原生挂载");
-        JsonObject result = status(box);
-        switch (cmd.action) {
-            case "zoneBoxMountMain", "zoneBoxStatus" -> { }
-            case "zoneBoxEdit" -> {
-                if (box.special() || player == null || WorldAccess.zoneObserver() || player.getCommandSenderWorld() != level
-                    || cmd.zoneRevision != box.manifest().geometryRevision()) throw new IOException("时区范围或玩家写权已变化");
-                var part = ZoneBounds.readGeometry(cmd.zonePart);
-                var next = box.manifest().edit(part, cmd.zoneActivation);
-                ZoneCrossInteraction.closeForBox(level);
-                if (cmd.zoneActivation) prepareArea(level, player, part, next.bounds());
-                BlockBoxMigrator.beginEdit(box, next);
-                WorldAccess.zoneBoundaryBlocked(true);
+        BoxLifecycle.command(Nexus.bridge(), cmd, box, new BoxLifecycle.NativeSide() {
+            @Override public boolean hasPlayer() { return player != null && player.getCommandSenderWorld() == level; }
+            @Override public boolean peerControls(long epoch, long revision) { return ZoneLocalSession.peerControls(epoch, revision); }
+            @Override public void closeInteractions() throws Exception { ZoneCrossInteraction.closeForBox(level); }
+            @Override public void prepare(ZoneBounds part, ZoneBounds after) throws IOException { prepareArea(level, player, part, after); }
+            @Override public void promote() throws Exception { ZoneBoxRuntime.promote(box); }
+            @Override public void border(String mode) { peerBorder(box.manifest(), mode); }
+            @Override public JsonObject player(boolean recover) throws Exception {
+                return recover ? ZoneObserverSession.recoverBoxMain(box, player) : ZoneObserverSession.safeBoxMain(box, player);
             }
-            case "zoneBoxActivatePeer" -> {
-                if (!box.special() || !box.nativeReady()) throw new IOException("方块盒客端尚未加载");
-                WorldAccess.activateZone();
-                WorldAccess.zoneBoundaryBlocked(false);
-                peerBorder(box.manifest(), cmd.zoneBorderMode);
-            }
-            case "zoneBoxBorder" -> {
-                if (!box.special()) throw new IOException("原生客端边框命令的目标不符");
-                peerBorder(box.manifest(), cmd.zoneBorderMode);
-            }
-            case "zoneBoxOnline" -> {
-                if (box.special()) throw new IOException("主端负责激活方块盒");
-                if (box.manifest().state() == BlockBoxManifest.State.DEGRADED) box.transition(BlockBoxManifest.State.ACTIVE);
-                if (box.manifest().state() != BlockBoxManifest.State.ACTIVE || !box.projectionReady())
-                    throw new IOException("方块盒占位投影尚未同步");
-                WorldAccess.zoneBoundaryBlocked(false);
-            }
-            case "zoneBoxDegrade" -> {
-                if (box.manifest().state() == BlockBoxManifest.State.ACTIVE) box.transition(BlockBoxManifest.State.DEGRADED);
-                WorldAccess.zoneBoundaryBlocked(true);
-            }
-            case "zoneBoxSafe", "zoneBoxRecover" -> {
-                if (player == null || box.special()) throw new IOException("需要原生主端玩家");
-                result = cmd.action.equals("zoneBoxSafe")
-                    ? ZoneObserverSession.safeBoxMain(box, player) : ZoneObserverSession.recoverBoxMain(box, player);
-            }
-            case "zoneBoxCloseInteractions" -> ZoneCrossInteraction.closeForBox(level);
-            case "zoneBoxCancelCreate" -> BlockBoxMigrator.cancelCreating(box);
-            case "zoneBoxReleaseMain" -> {
-                if (box.special() || !box.archived()) throw new IOException("仅归档完成后释放主端控制");
+            @Override public void release() throws IOException {
                 if (player != null) ZoneObserverSession.releaseBoxMain(player);
-                WorldAccess.zoneBoundaryBlocked(false);
+                if (box.inventoryOnly()) BlockBoxWorldStore.releaseInventory(box);
             }
-            case "zoneBoxUnlock" -> {
-                if (player == null || WorldAccess.zoneObserver()) throw new IOException("先将玩家迁回原生主世界");
-                ZoneCrossInteraction.closeForBox(level);
-                BlockBoxMigrator.beginUnlock(box);
-                WorldAccess.zoneBoundaryBlocked(true);
-            }
-            default -> throw new IOException("未知方块盒操作 " + cmd.action);
-        }
-        Nexus.bridge().status(cmd.id, "ZONE_BOX_ACK", "方块盒原生操作已确认", result);
+        });
         return true;
     }
 
+    private static void promote(BlockBoxWorldStore.Session box) throws Exception {
+        if (!box.inventoryOnly()) return;
+        var server = box.level().getServer();
+        BlockBoxWorldStore.commitInventory(box);
+        StreamingWorld.detachStreamingForBox(server);
+    }
+
     private static void prepareArea(ServerLevel level, ServerPlayer player, ZoneBounds part, ZoneBounds bounds) throws IOException {
-        if (part.minY < level.getMinBuildHeight() || part.maxY > level.getMaxBuildHeight()
-            || part.isChunkPart() && (part.minY != level.getMinBuildHeight() || part.maxY != level.getMaxBuildHeight())
+        for (var area : part.parts()) {
+            var checked = MovingPlots.bind(level, area);
+            if (!java.util.Objects.equals(checked.plotId(), area.plotId()))
+                throw new IOException("子世界区域需要使用区域调谐器选择");
+        }
+        if (!part.fitsHeight(level.getMinBuildHeight(), level.getMaxBuildHeight(), false)
             || !level.getWorldBorder().isWithinBounds(new net.minecraft.world.phys.AABB(part.minX, part.minY, part.minZ,
                 part.maxX, part.maxY, part.maxZ))) throw new IOException("时区超出主世界的建造高度或世界边界");
         var safe = ZoneColumnTransition.safeMainPosition(level, player, bounds);
         var feet = ZoneObserverSession.boxFoot(player);
-        if (bounds.contains(feet.x, feet.y, feet.z)) {
-            player.closeContainer();
-            player.connection.teleport(safe.get("x").getAsDouble(), safe.get("y").getAsDouble(), safe.get("z").getAsDouble(),
-                player.getYRot(), player.getXRot());
-            player.setDeltaMovement(net.minecraft.world.phys.Vec3.ZERO);
-            player.fallDistance = 0;
-        }
+        if (bounds.contains(feet.x, feet.y, feet.z)) moveToSafeMain(player, safe);
         ZoneObserverSession.boxResized(player, safe);
+    }
+
+    static void moveToSafeMain(ServerPlayer player, JsonObject safe) {
+        player.closeContainer();
+        player.connection.teleport(safe.get("x").getAsDouble(), safe.get("y").getAsDouble(), safe.get("z").getAsDouble(),
+            player.getYRot(), player.getXRot());
+        player.setDeltaMovement(net.minecraft.world.phys.Vec3.ZERO);
+        player.fallDistance = 0;
     }
 
     static void tick(ServerLevel level, ServerPlayer player) throws Exception {
@@ -137,30 +114,60 @@ final class ZoneBoxRuntime {
         if (box == null) return;
         if (box.special()) {
             var manifest = box.manifest();
-            ZoneBorder.setBox(manifest.zoneId().equals(peerBorderZone) ? peerBorderMode : "auto", manifest);
+            ZoneBorderState.setBox(manifest.zoneId().equals(peerBorderZone) ? peerBorderMode : "auto", manifest);
         }
         if (box.archived()) {
+            ZoneEntry.close(level.getServer());
             if (!box.special()) WorldAccess.zoneBoundaryBlocked(false);
             return;
         }
+        TerrainGeneration.tick(box);
         syncEnvironment(level, box);
         box.enableAutomaticCapabilities();
         if (player != null) {
             ZoneObserverSession.joinBox(box, player);
             if (box.special() && WorldAccess.zoneOpening() && box.nativeReady()) WorldAccess.zoneReady(Nexus.bridge());
-            if (level.getGameTime() % 40 == 0) try {
-                ZoneObserverSession.checkpointBox(box, player, null, false);
+            if (!ZoneEntry.waiting(level.getServer()) && level.getGameTime() % 40 == 0) try {
+                ZoneObserverSession.checkpointBox(box, player);
             } catch (IOException busy) {
                 Nexus.bridge().diagnostics.put("zoneBoxCheckpoint", busy.toString());
             }
         }
+        box.drops().tick(box.manifest().bounds(), box.manifest().layoutRevision(),
+            box.live() && box.manifest().state() == BlockBoxManifest.State.ACTIVE,!box.saving());
         ZoneCrossInteraction.tick(level);
+        if (box.inventoryOnly()) {
+            // A streaming restart requires a local player snapshot. Once player
+            // ownership has moved, only the native mount can save this terrain
+            // without replacing the remote owner's state with the observer.
+            var session = ZoneLocalSession.state();
+            var current = session == null ? null : session.current();
+            if (box.manifest().needsCellMount() || current != null && current.bounds().isBlockBox()
+                    && current.specialOwns() && current.layoutRevision() == box.manifest().layoutRevision()
+                    && player != null && ZoneObserverSession.observes(player)) promote(box);
+        }
+        ZoneObserverSession.publishPlayerPose(level);
         ZoneObserverSession.followSharedView(level);
-        if (box.special() && box.manifest().state() != BlockBoxManifest.State.ACTIVE) WorldAccess.zoneBoundaryBlocked(true);
-        else if (box.special() && box.projectionReady() && box.manifest().state() == BlockBoxManifest.State.ACTIVE)
-            WorldAccess.zoneBoundaryBlocked(false);
-        try { BlockBoxWorldStore.tickNative(level); }
+        try {
+            BlockBoxWorldStore.tickNative(level, ZoneLocalSession.boxLink());
+            var coordinator = ZoneLocalSession.main();
+            if (!box.special() && coordinator != null) coordinator.nativeLayout(box.manifest());
+            boolean mounted = !box.archived();
+            WorldAccess.zoneBoundaryBlocked(mounted && !box.live(), mounted && box.saving());
+            if (ZoneEntry.waiting(level.getServer())) ZoneEntry.advance(level.getServer(),box.manifest(),box.live());
+            Nexus.bridge().diagnostics.remove("zoneBoxProjection");
+            String issue = box.singleBlocks().issue();
+            if (issue != null) Nexus.bridge().diagnostics.put("zoneSingleBlock", issue);
+            else Nexus.bridge().diagnostics.remove("zoneSingleBlock");
+        }
         catch (RuntimeException failed) {
+            // A pending save still fences writes. Do not retire a verified live
+            // projection just because its checkpoint has not completed.
+            if (failed instanceof BoxProjection.SaveFailed && box.live() && box.saving()) {
+                WorldAccess.zoneBoundaryBlocked(false,true);
+                Nexus.bridge().diagnostics.put("zoneBoxSaveError", failed.getCause().toString());
+                return;
+            }
             WorldAccess.zoneBoundaryBlocked(true);
             com.nobodiiiii.nexus.box.BlockBoxProxySync.setDormant(level, box.manifest().bounds(), true);
             Nexus.bridge().diagnostics.put("zoneBoxProjection", failed.toString());
@@ -168,33 +175,46 @@ final class ZoneBoxRuntime {
     }
 
     private static void syncEnvironment(ServerLevel level, BlockBoxWorldStore.Session box) {
-        var sync = ZoneLocalSession.frames();
-        var config = sync == null ? null : sync.config();
-        if (config == null || !config.bounds().isBlockBox() || !sync.interactionPeer()
-            || box.manifest().state() != BlockBoxManifest.State.ACTIVE
-            || config.layout().borderRevision != box.manifest().geometryRevision()) return;
-        if (!box.special()) sync.publishEnvironment(config, ZoneBoxEnvironment.capture(level));
-        else {
-            var environment = sync.takeEnvironment(config);
-            if (environment != null) environment.apply(level);
-        }
+        if (!Features.ENVIRONMENT) return;
+        var session = ZoneLocalSession.state();
+        var current = session == null ? null : session.current();
+        if (current == null || !current.bounds().isBlockBox() || !session.interactionPeer()
+            || !box.live() || box.manifest().state() != BlockBoxManifest.State.ACTIVE
+            || current.layoutRevision() != box.manifest().layoutRevision()) return;
+        var environment = session.exchangeEnvironment(current,
+            session.ownsAuthority(current) ? NativeEnvironment.capture(level) : null);
+        if (environment != null) NativeEnvironment.apply(level, environment);
     }
 
     private static void peerBorder(BlockBoxManifest manifest, String mode) {
         peerBorderZone = manifest.zoneId();
         peerBorderMode = mode == null ? "auto" : mode;
-        ZoneBorder.setBox(peerBorderMode, manifest);
+        ZoneBorderState.setBox(peerBorderMode, manifest);
     }
 
-    static JsonObject status(BlockBoxWorldStore.Session box) {
-        return AtomicFiles.objectOf("state", box.manifest().state().name(), "ready", box.projectionReady(),
-            "problem", box.migrationIssue() == null ? "" : box.migrationIssue());
+    static JsonObject prepared(ServerLevel level, ZoneHandoffControl.Message message) throws Exception {
+        var box = BlockBoxWorldStore.session(level);
+        var action = ZoneHandoffControl.Action.valueOf(message.body().get("action").getAsString());
+        boolean opening = action == ZoneHandoffControl.Action.WARM || action == ZoneHandoffControl.Action.SEAL
+            || action == ZoneHandoffControl.Action.PREPARE;
+        if (box == null || !WorldAccess.mayPublish() || box.manifest().state() != BlockBoxManifest.State.ACTIVE
+            || opening && (!box.projectionReady() || WorldAccess.zoneBoundaryBlocked()))
+            throw new IOException("方块盒边界尚未就绪");
+        var manifest = box.manifest();
+        if (message.body().getAsJsonObject("ticket").get("borderRevision").getAsLong() != manifest.layoutRevision())
+            throw new IOException("方块盒准备票据的几何版本已变化");
+        String scope = box.special() ? ZoneProtocol.scope(manifest.zoneId()) : ZoneProtocol.MAIN;
+        return ZoneObserverSession.preparedCommand(level, resident(level.getServer()), manifest.bounds().playerSpace(), scope,
+            manifest.scopeEpoch(), message);
+    }
+
+    static WorldService motionService() {
+        return WorldService.open(Path.of(System.getProperty("nexus.ipcAuthority")), System.getProperty("nexus.worldId"));
     }
 
     static void observe(BlockBoxWorldStore.Session box, ServerPlayer player, ZoneNativeInput.Marker marker, boolean ordered) {
         if (box.archived()) return;
-        var service = WorldService.open(Path.of(System.getProperty("nexus.ipcAuthority")), System.getProperty("nexus.worldId"));
         String scope = box.special() ? ZoneProtocol.scope(box.manifest().zoneId()) : ZoneProtocol.MAIN;
-        ZoneObserverSession.observe(player, service, box.manifest().bounds(), scope, marker, ordered);
+        ZoneObserverSession.observe(player, motionService(), box.manifest().bounds().playerSpace(), scope, marker, ordered);
     }
 }

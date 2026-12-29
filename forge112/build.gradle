@@ -1,0 +1,10 @@
+plugins {
+    id 'net.minecraftforge.gradle' version '6.0.54'
+}
+
+ext.gameVersion = '1.12.2'
+ext.forgeVersion = '14.23.5.2860'
+apply from: '../gradle/legacy.gradle'
+minecraft { mappings channel: 'stable', version: '39-1.12' }
+dependencies { minecraft "net.minecraftforge:forge:${gameVersion}-${forgeVersion}" }
+tasks.named('jar', Jar) { finalizedBy 'reobfJar' }

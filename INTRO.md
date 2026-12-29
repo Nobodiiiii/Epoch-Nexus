@@ -2,80 +2,118 @@
 
 [English](#english) | [简体中文](#简体中文)
 
+## English
+
+**Play different versions of Minecraft in the same world.**
+
+Epoch Nexus allows two different versions of Minecraft to share a single world, bringing together blocks, items, mobs, and mods from different versions and allowing them to interact with one another.
+
+You can switch versions at any time to use items and blocks from the other version, or assign part of your world to run in a different version. We call these regions **Epoch Zones**.
+
+Each version runs independently, preserving its native game mechanics and mod environment. Both views are combined in real time, and control automatically switches between instances as you cross a zone boundary.
+
+### Features
+
+- **Flexible Epoch Zones**\
+  From a single block to entire chunks, choose how much of your world belongs to each version.
+
+- **Switch versions on the fly**\
+  Switch your game version in place using the tabs on the right of your inventory. Keep the same inventory and access each version’s native Creative inventory.
+
+- **Cross-version building**\
+  Place blocks from different versions side by side without creating a zone first. Each block runs natively in its own version.
+
+- **Cross-version interactions**\
+  Use blocks, open machine interfaces, pick up items, and interact with mobs from the other version. Compatible machines can also exchange items, fluids, and energy.
+
+- **Mixed terrain generation**\
+  Choose which version generates new chunks, or let terrain generation follow your current game version.
+
+- **Sable support (experimental)**\
+  Combine blocks from different versions on the same moving structure, extending cross-version building to moving creations.
+
+### Supported Versions
+
+| Minecraft | Loader | Java |
+|---|---|---|
+| 1.12.2 | Forge 14.23.5.2860 | 8 |
+| 1.20.1 | Forge 47.4.0+ (47.x) | 17 |
+| 1.21.1 | NeoForge 21.1.234+ (21.1.x) | 21 |
+
+Any two of these versions can be paired, and either can host the world.
+
+### Getting Started
+
+1. Install the corresponding version of Epoch Nexus in two separate game instances and launch both.
+2. Enter a single-player world in one instance and leave the other at its title screen.
+3. Open your inventory to switch versions, or use an Epoch Zone Tuner to create a zone.
+4. Press **X** to manage connections, zones, and settings.
+
+### Requirements & Notes
+
+- Windows x64 only. Both game clients must run simultaneously.
+- Only private single-player Overworlds are supported. Keep the world closed to LAN.
+- Each instance can have its own set of mods. Compatibility depends on how individual mods are implemented.
+- **Creating a zone permanently clears content outside the destination version’s build height within the selected area.** Review the selection carefully before confirming.
+- Both instances communicate locally. The mod bundles a Win64 native library for shared memory, GPU compositing, and window management. It includes no telemetry or remote downloads.
+
+[User Guide](README.md#english) · [Changelog](CHANGELOG.md#english) · [Security & Privacy](SECURITY.md#english)
+
 ---
 
-<a id="english"></a>
+## 简体中文
 
-Play multiple Minecraft versions in one single-player world, switching versions seamlessly as you cross a boundary.
+**在同一个世界里，游玩不同版本的 Minecraft。**
 
-Epoch Nexus pairs two local game clients on your PC. Each side runs its own version natively, composites frames across the boundary, and hands off control as you step in and out of a zone. This approach bypasses the near-impossible challenge of building a cross-version code translation layer.
+Epoch Nexus 允许两个不同版本的 Minecraft 共享同一个世界，让原本属于不同版本的方块、物品、生物和模组在同一个世界中共存、交互。
 
-#### Highlights
+你可以随时切换版本，使用另一个版本的物品和方块，也可以将世界的一部分划分为由另一个版本运行的区域，我们称之为**时区**。
 
-- **Flexible zones:** Claim full chunk columns with the **Chunk Tuner** or mark 3D boxes with the **Area Tuner**, and release them back to the Overworld anytime.
-- **Native on both sides:** Each version runs in its own client, preserving native blocks, entities, rendering, audio, and version-specific mods within its zone.
-- **Seamless crossing:** Cross-boundary frames are composited live on the GPU; stepping across automatically hands off focus, movement, and borderless fullscreen (`F11`).
-- **Simple management:** Press **X** (`/epoch_nexus gui`) to manage connections, zone borders, chunk columns, and stored items.
+两个版本各自独立运行，保留原有的游戏机制和模组环境。它们的画面实时合成，跨过时区边界时，玩家的控制权也会随之切换。
 
-#### How to Use
+### 核心特性
 
-1. Install the matching mod JAR into two separate profiles and **launch both game instances manually**.
-2. Open a private single-player Overworld in one instance and leave the other on its **title screen**.
-3. Use a **Tuner** (or press **X**) to select an area, click the other instance, and confirm—once ready, just walk across.
+- **自由划分时区**\
+  从单个方块到整片区块，你可以自由选择不同版本在世界中所占的范围。
 
-#### Version Support
+- **随时切换版本**\
+  通过背包右侧的标签原地切换游戏版本，共用同一份背包，并使用各版本原生的创造模式物品栏。
 
-| Minecraft | Loader                | Status      |
-| --------- | --------------------- | ----------- |
-| 1.18.2    | Forge 40.3.12+ (40.x) | Supported   |
-| 1.20.1    | Forge 47.4.0+ (47.x)  | Supported   |
-| 1.7.10    | TBD                   | Coming soon |
-| 1.12.2    | TBD                   | Coming soon |
-| 1.16.5    | TBD                   | Coming soon |
-| 1.21.1    | TBD                   | Coming soon |
-| 26.1      | TBD                   | Coming soon |
+- **跨版本建造**\
+  将不同版本的方块放在一起，无需提前划定时区。每个方块都由其所属版本原生运行。
 
-#### Requirements & Notes
+- **跨版本交互**\
+  你可以操作另一个版本的方块、打开机器界面、拾取物品，或与另一个版本的生物互动。兼容的机器之间还可以传输物品、流体和能量。
 
-- **Windows x64** and **Java 17**, with two separate profiles under the same OS account.
-- **Private single-player Overworld only** (not open to LAN). Always back up your entire world folder before trying the beta.
-- Uses local loopback communication (`127.0.0.1`) and bundles a Win64 native bridge for GPU frame sharing and window handoff (no telemetry or remote downloads; see [SECURITY.md](https://github.com/Nobodiiiii/Epoch-Nexus/blob/main/SECURITY.md)).
+- **混合地形生成**\
+  自由选择由哪个版本生成新的区块，或让地形生成跟随玩家当前的游戏版本。
 
----
+- **Sable 支持（实验性）**\
+  在同一个移动结构上使用不同版本的方块，让跨版本建造不再局限于静止的世界。
 
-<a id="简体中文"></a>
+### 支持版本
 
-让多个 Minecraft 版本在同一张单人存档中共存，跨过边界即可实时切换版本与画面。
+| Minecraft | 加载器 | Java |
+|---|---|---|
+| 1.12.2 | Forge 14.23.5.2860 | 8 |
+| 1.20.1 | Forge 47.4.0+（47.x） | 17 |
+| 1.21.1 | NeoForge 21.1.234+（21.1.x） | 21 |
 
-模组会连接你在本机同时启动的两个独立游戏客户端，两端各自原生加载对应版本，在边界处实时拼接画面；当你走入或走出时区时，控制权会自动切换到对应版本。这种方式直接绕过了几乎不可能实现的跨版本代码转译层。
+以上版本可任意两两组合，任一版本均可作为主端。
 
-#### 核心特性
+### 使用方式
 
-- **自由划定时区**：用**区块调谐器**按整块区块列划区，或用**区域调谐器**框选三维范围，随时可将时区释放迁回主世界。
-- **双端原生运行**：两端由各自的客户端原生驱动，保留对应版本的方块、实体、渲染、空间音效以及各版本专属模组。
-- **无缝跨界体验**：通过本机 GPU 共享实时拼接双端画面，跨界时自动交接窗口焦点与移动状态，并内置同步的 Windows 无边框全屏（`F11`）。
-- **便捷管理面板**：按 **X**（或 `/epoch_nexus gui`）即可管理双端连接、边界线显示、区块列与封存物品。
+1. 在两个独立的游戏实例中分别安装对应版本的 Epoch Nexus，并启动两个实例。
+2. 在其中一个实例中进入单人世界，另一个实例停留在主菜单。
+3. 打开背包即可切换版本，或使用时区调谐器划定时区。
+4. 按 **X** 打开时区管理面板，管理连接、时区及相关设置。
 
-#### 使用方式
+### 环境要求与注意事项
 
-1. 为两个独立实例分别安装对应版本的模组，并**手动启动两个游戏客户端**。
-2. 在其中一个实例进入单人主世界，另一实例停留在**主菜单**。
-3. 用**调谐器**（或按 **X**）划定范围，点选另一实例并确认；创建完成后直接走入即可跨界。
+- 仅支持 Windows x64，需要同时运行两个游戏客户端。
+- 仅支持未向局域网开放的单人主世界。
+- 两端可以安装不同的模组，具体兼容性取决于模组的实现方式。
+- **创建时区时，选区内超出目标版本建造高度的内容将被永久清空。** 请在确认前仔细核对。
+- 两个实例仅在本机通信。模组内嵌 Win64 原生库，用于共享内存、GPU 画面合成及窗口控制，不包含遥测或远程下载功能。
 
-#### 版本支持
-
-| Minecraft | 加载器                | 状态     |
-| --------- | --------------------- | -------- |
-| 1.18.2    | Forge 40.3.12+ (40.x) | 已支持   |
-| 1.20.1    | Forge 47.4.0+ (47.x)  | 已支持   |
-| 1.7.10    | 待定                  | 即将支持 |
-| 1.12.2    | 待定                  | 即将支持 |
-| 1.16.5    | 待定                  | 即将支持 |
-| 1.21.1    | 待定                  | 即将支持 |
-| 26.1      | 待定                  | 即将支持 |
-
-#### 环境要求与说明
-
-- 需 **Windows x64** 与 **Java 17**，在同一台电脑和系统账户下准备两个独立实例。
-- 仅支持**未开放局域网的单人主世界**；体验测试版前请退出双端并完整备份世界文件夹。
-- 仅通过本机回环地址（`127.0.0.1`）通信，并内嵌 Win64 原生桥用于 GPU 画面共享与窗口交接（无遥测与远程下载，详见 [SECURITY.md](https://github.com/Nobodiiiii/Epoch-Nexus/blob/main/SECURITY.md)）。
+[详细使用说明](README.md#简体中文) · [更新日志](CHANGELOG.md#简体中文) · [安全与隐私说明](SECURITY.md#简体中文)

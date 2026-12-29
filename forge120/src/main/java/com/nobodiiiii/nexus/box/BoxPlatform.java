@@ -1,6 +1,14 @@
 package com.nobodiiiii.nexus.box;
 
 import net.minecraft.world.level.block.state.BlockBehaviour;
+import net.minecraft.core.BlockPos;
+import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.BlockGetter;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.phys.HitResult;
+import com.nobodiiiii.nexus.ModernPick;
 import net.minecraftforge.common.capabilities.Capability;
 import net.minecraftforge.energy.IEnergyStorage;
 import net.minecraftforge.fluids.capability.IFluidHandler;
@@ -9,6 +17,22 @@ import net.minecraft.world.level.material.PushReaction;
 import net.minecraftforge.common.capabilities.ForgeCapabilities;
 
 final class BoxPlatform {
+    static net.minecraft.network.chat.MutableComponent translate(String key) {
+        return net.minecraft.network.chat.Component.translatable(key);
+    }
+
+    static abstract class PickTarget extends Block {
+        PickTarget(BlockBehaviour.Properties properties) { super(properties); }
+
+        @Override public ItemStack getCloneItemStack(BlockState state,HitResult hit,BlockGetter level,BlockPos pos,Player player) {
+            return ModernPick.block(level,pos,true,hit,player);
+        }
+
+        @Override public ItemStack getCloneItemStack(BlockGetter level,BlockPos pos,BlockState state) {
+            return ModernPick.block(level,pos,false,null,null);
+        }
+    }
+
     static Capability<IItemHandler> items() { return ForgeCapabilities.ITEM_HANDLER; }
     static Capability<IFluidHandler> fluids() { return ForgeCapabilities.FLUID_HANDLER; }
     static Capability<IEnergyStorage> energy() { return ForgeCapabilities.ENERGY; }
@@ -25,19 +49,5 @@ final class BoxPlatform {
         net.minecraftforge.common.MinecraftForge.EVENT_BUS.unregister(LOAD);
         net.minecraftforge.common.MinecraftForge.EVENT_BUS.unregister(SAVE);
     }
-    static boolean atomicStorage(net.minecraft.world.level.block.entity.BlockEntity tile) {
-        if (tile == null) return false;
-        if (tile instanceof BlockBoxCapabilityBridge.SameChunkCapabilities) return true;
-        var type = net.minecraftforge.registries.ForgeRegistries.BLOCK_ENTITY_TYPES.getKey(tile.getType());
-        if (type == null) return false;
-        if (tile instanceof net.minecraft.world.level.block.entity.BaseContainerBlockEntity && type.getNamespace().equals("minecraft")) {
-            var state = tile.getBlockState();
-            return !state.hasProperty(net.minecraft.world.level.block.ChestBlock.TYPE)
-                || state.getValue(net.minecraft.world.level.block.ChestBlock.TYPE) == net.minecraft.world.level.block.state.properties.ChestType.SINGLE;
-        }
-        return java.util.Arrays.stream(System.getProperty("nexus.box.atomicCapabilityTypes", "").split(","))
-            .map(String::trim).anyMatch(type.toString()::equals);
-    }
-
     private BoxPlatform() {}
 }

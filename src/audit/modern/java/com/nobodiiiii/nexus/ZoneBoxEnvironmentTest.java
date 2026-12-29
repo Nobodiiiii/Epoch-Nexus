@@ -2,10 +2,8 @@ package com.nobodiiiii.nexus;
 
 import com.nobodiiiii.nexus.zone.ZoneBounds;
 import com.nobodiiiii.nexus.zone.ZoneCameraMath;
-import com.nobodiiiii.nexus.zone.ZoneFrameWire;
-import com.nobodiiiii.nexus.zone.ZoneSoundEvent;
-import net.minecraft.client.resources.sounds.AbstractSoundInstance;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.sounds.SoundSource;
 import net.minecraft.world.Difficulty;
 import net.minecraft.world.level.GameRules;
 import net.minecraft.world.level.GameType;
@@ -14,7 +12,6 @@ import net.minecraft.world.level.LevelSettings;
 import net.minecraft.world.level.storage.PrimaryLevelData;
 
 import java.util.List;
-import java.util.UUID;
 
 final class ZoneBoxEnvironmentTest {
     static void run() throws ReflectiveOperationException {
@@ -34,13 +31,13 @@ final class ZoneBoxEnvironmentTest {
         rules.getRule(GameRules.RULE_RANDOMTICKING).set(0, null);
         rules.getRule(GameRules.RULE_KEEPINVENTORY).set(true, null);
         guest.getGameRules().getRule(GameRules.RULE_SPAWN_RADIUS).set(42, null);
-        var update = ZoneBoxEnvironment.read(ZoneBoxEnvironment.capture(main).json());
-        update.apply(guest);
+        var update = ZoneBoxEnvironment.read(NativeEnvironment.capture(main).json());
+        NativeEnvironment.apply(guest, update);
         check(guest.getDayTime() == main.getDayTime() && guest.getGameTime() == 320, "日历同步不得改写时区的计划刻时钟");
         check(guest.getRainLevel(1) == .5f && guest.getThunderLevel(1) == .375f
             && guest.getLevelData().isRaining() && guest.getLevelData().isThundering()
             && ((PrimaryLevelData) guest.getLevelData()).getThunderTime() == 456, "雷暴强度、开关和计时保持一致");
-        check(ZoneBoxEnvironment.flags(guest.getGameRules()) == ZoneBoxEnvironment.flags(rules)
+        check(NativeEnvironment.flags(guest.getGameRules()) == NativeEnvironment.flags(rules)
             && guest.getGameRules().getInt(GameRules.RULE_RANDOMTICKING) == 0
             && guest.getGameRules().getInt(GameRules.RULE_SPAWN_RADIUS) == 42, "只覆盖共享规则");
         main.setDayTime(1000);
@@ -49,7 +46,7 @@ final class ZoneBoxEnvironmentTest {
         weather.setThundering(false);
         weather.setClearWeatherTime(100);
         main.setRainLevel(0);
-        ZoneBoxEnvironment.capture(main).apply(guest);
+        NativeEnvironment.apply(guest, NativeEnvironment.capture(main));
         check(guest.getDayTime() == 1000 && guest.getGameRules().getBoolean(GameRules.RULE_DAYLIGHT)
             && !guest.getLevelData().isRaining() && !guest.getLevelData().isThundering()
             && ((PrimaryLevelData) guest.getLevelData()).getClearWeatherTime() == 100, "主端回拨时间、恢复昼夜和放晴");
@@ -69,28 +66,20 @@ final class ZoneBoxEnvironmentTest {
         return level;
     }
 
-    private static void verifySound() throws ReflectiveOperationException {
+    private static void verifySound() {
         var boxes = ZoneBounds.union(List.of(ZoneBounds.blockBox(-1, 64, 0, 2, 65, 2), ZoneBounds.blockBox(-1, 70, 0, 2, 71, 2)));
-        var layout = new ZoneFrameWire.RenderLayout(1, 1, 64, 64);
         var camera = new ZoneCameraMath.CameraFramePacket(1, new ZoneCameraMath.Vec3(-.5, 66, 1), 53, -15, 0,
             70, .1f, 512, 64, 64, 0, 2, 1, 1, boxes);
         var listener = new ClientAudio.ListenerCamera(camera);
         check(listener.isInitialized() && listener.getPosition().x == -.5 && listener.getPosition().y == 66
             && listener.getYRot() == 53 && listener.getXRot() == -15, "后台听音位置与朝向应取自共享相机");
-        for (boolean inside : List.of(true, false)) {
-            var main = new ZoneFrameWire.RenderFrame(layout, boxes, 2, false, !inside, inside ? camera : null);
-            var guest = new ZoneFrameWire.RenderFrame(layout, boxes, 2, true, inside, inside ? null : camera);
-            for (int y : new int[]{63, 64, 66, 70, 72}) {
-                var sound = ZoneNativeSound.playback(new ZoneSoundEvent(UUID.randomUUID(), "example:machine.loop",
-                    ZoneSoundEvent.Category.BLOCKS, 2, -.5, y, 1, .75f, 1.25f, true));
-                set(AbstractSoundInstance.class, sound, "looping", true);
-                boolean inBox = y == 64 || y == 70;
-                check(ClientAudio.boxSound(main, sound) != inBox && ClientAudio.boxSound(guest, sound) == inBox,
-                    "纵向分层、夹层和上表面各有唯一声源");
-                set(AbstractSoundInstance.class, sound, "relative", true);
-                check(ClientAudio.boxSound(main, sound) == !inside && ClientAudio.boxSound(guest, sound) == inside,
-                    "相对音效仅由前台播放");
-            }
+        for (SoundSource source : SoundSource.values()) {
+            boolean background = source == SoundSource.MUSIC || source == SoundSource.WEATHER || source == SoundSource.AMBIENT;
+            check(ClientAudio.allow(false, true, false, source), "主实例保留全部原生音效和固定背景音: " + source);
+            check(!ClientAudio.allow(false, true, true, source), "对端暂停时观察端屏蔽新音效: " + source);
+            check(!ClientAudio.allow(true, false, false, source), "待机客端屏蔽全部音效: " + source);
+            check(ClientAudio.allow(true, true, false, source) == !background, "活跃客端只屏蔽背景音其余原生直出: " + source);
+            check(!ClientAudio.allow(true, true, true, source), "对端暂停时客端屏蔽新音效: " + source);
         }
     }
 

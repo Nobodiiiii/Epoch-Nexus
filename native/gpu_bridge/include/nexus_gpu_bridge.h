@@ -21,13 +21,15 @@ enum {
     NGB_WRONG_ADAPTER = -4, NGB_DEVICE_LOST = -5, NGB_PEER_GONE = -6,
     NGB_STALE = -7, NGB_DRIVER_ERROR = -8
 };
-enum { NGB_ABI = 1, NGB_MAX_SLOTS = 4, NGB_MAX_PLANES = 4 };
+/* ABI 2 requires four SCENE planes. The V1 structure layouts remain unchanged. */
+enum { NGB_ABI = 2, NGB_MAX_SLOTS = 4, NGB_MAX_PLANES = 4 };
 enum { NGB_EXT = 1, NGB_WGL = 2 };
 enum { NGB_RGBA8 = 1, NGB_R32F = 2 };
 enum { NGB_DEPTH = 1, NGB_SCENE = 2, NGB_FINAL = 3 };
 enum { NGB_RETIRED = 1, NGB_WGL_COPY = 2, NGB_WGL_DIRECT_REGISTERED = 4 };
 enum { NGB_WINDOW_VISIBLE = 1, NGB_WINDOW_ICONIC = 2, NGB_WINDOW_FOREGROUND = 4 };
-enum { NGB_WINDOW_ALIGN = 1, NGB_WINDOW_ALLOW = 2, NGB_WINDOW_RAISE = 3, NGB_WINDOW_PARK = 4 };
+enum { NGB_WINDOW_ALIGN = 1, NGB_WINDOW_ALLOW = 2, NGB_WINDOW_RAISE = 3, NGB_WINDOW_PARK = 4,
+       NGB_WINDOW_PASS = 5 };
 
 #pragma pack(push, 8)
 typedef struct {

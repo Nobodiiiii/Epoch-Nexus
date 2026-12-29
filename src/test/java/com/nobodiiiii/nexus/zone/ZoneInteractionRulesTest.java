@@ -1,5 +1,6 @@
 package com.nobodiiiii.nexus.zone;
 
+import com.nobodiiiii.nexus.bridge.TestFiles;
 import com.nobodiiiii.nexus.runtime.ZoneInventoryLoan;
 
 import java.nio.file.Files;
@@ -60,10 +61,24 @@ public final class ZoneInteractionRulesTest {
             var abandoned = new ZoneInventoryLoan(directory, UUID.randomUUID(), player, 4);
             abandoned.offer(offered);
             check(abandoned.cancel().inventory().equals(offered) && abandoned.claim() == null, "Cancel before target execution returns unchanged custody");
+            var edge = new ZonePlayGate.Edge(12,2);
+            var attack = new ZoneInventoryLoan(directory, UUID.randomUUID(), player, 4);
+            attack.offer(offered,edge,0);
+            check(attack.claim(new ZonePlayGate.Edge(12,3))==null && attack.claim(edge).attackTicks()==0
+                && attack.claim(edge)==null,"Rapid attacks must keep their zero charge and be claimed only once");
+            attack.returned(offered,true,0,false,true);
+            check(attack.read().attackSpent(),"Missing attack receipt");
+            var block = new ZoneInventoryLoan(directory, UUID.randomUUID(), player, 4);
+            block.offer(offered,edge,16);
+            block.claim(edge);
+            block.returned(offered,true);
+            check(!block.read().attackSpent(),"Block mining spent the player's attack clock");
+            var stale = new ZoneInventoryLoan(directory, UUID.randomUUID(), player, 4);
+            stale.offer(offered,edge,16);
+            check(!stale.cancel().attackSpent(),"A stale aim hint is not an attack");
+            check(!reopened.read().attackSpent() && reopened.read().attackTicks()==-1,"Ordinary loans carry no attack");
         } finally {
-            try (var paths = Files.walk(directory)) {
-                for (var path : paths.sorted(java.util.Comparator.reverseOrder()).toList()) Files.delete(path);
-            }
+            TestFiles.deleteTree(directory);
         }
         System.out.println("PASS 双向射线与就近遮挡、光标映射、界面序列、排他借用和断线收据");
     }

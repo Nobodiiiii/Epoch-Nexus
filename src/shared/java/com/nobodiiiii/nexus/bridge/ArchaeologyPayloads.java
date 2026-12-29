@@ -8,7 +8,7 @@ public final class ArchaeologyPayloads {
     private ArchaeologyPayloads() {}
 
     public static boolean supported(String version) {
-        return "1.20.1".equals(version);
+        return GameVersion.supports(version, GameVersion.Feature.ARCHAEOLOGY);
     }
 
     public static String tileIdForBlock(String block) {

@@ -34,9 +34,10 @@ public final class ZoneInputRouter {
     private static final ZonePlayGate gate = new ZonePlayGate();
     private static final ZonePlayGate.Devices<InputConstants.Key> devices = new ZonePlayGate.Devices<>();
     private static final ZonePlayGate.Cursor cursor = new ZonePlayGate.Cursor();
-    private static ZonePlayGate.Edge use, attack;
+    private static ZonePlayGate.Edge attack;
     private static long localEdge;
     private static boolean relocked;
+    private static boolean inWorld, background;
     private static final int[] movementScans = new int[7];
 
     /** The screen relay can claim the cursor and these callbacks for its current session. */
@@ -45,7 +46,35 @@ public final class ZoneInputRouter {
         pump(Minecraft.getInstance());
     }
 
-    static boolean blocked() { return gate.blocked() || remoteUi != null; }
+    static boolean blocked() { return gate.blocked() || remoteUi != null || ZoneFramePresenter.blocksInput(); }
+    private static boolean resuming() {
+        return relocked && (gate.canRelock() || gate.phase() == ZonePlayGate.Phase.COOLDOWN);
+    }
+    static boolean movementAllowed() {
+        return remoteUi == null && (!gate.blocked() || gate.placing() || resuming()) && !ZoneFramePresenter.blocksInput();
+    }
+
+    // Until a real menu opens, movement and releases stay native. Use presses can
+    // update the held bit, but cannot accumulate edges during the loan.
+    static boolean placementInput(net.minecraft.client.Options options, InputConstants.Key code, int scan, int action, int modifiers) {
+        return remoteUi == null && (gate.placing() || resuming() && movementKey(options, code)) && (action == GLFW_RELEASE
+            || bindings(ZoneHeldKeys.movement(options), code, scan, modifiers) != 0);
+    }
+
+    private static int scanCode(InputConstants.Key key) {
+        return switch (key.getType()) {
+            case SCANCODE -> key.getValue();
+            case KEYSYM -> key.getValue() >= GLFW_KEY_SPACE && key.getValue() <= GLFW_KEY_LAST
+                ? glfwGetKeyScancode(key.getValue()) : 0;
+            default -> 0;
+        };
+    }
+
+    static boolean movementKey(net.minecraft.client.Options options, InputConstants.Key key) {
+        if (key.getType() == InputConstants.Type.MOUSE || key.equals(options.keyInventory.getKey())) return false;
+        int scan = scanCode(key);
+        return scan != glfwGetKeyScancode(GLFW_KEY_ESCAPE) && !matchesScan(options.keyInventory, scan);
+    }
     static ZonePlayGate.Phase phase() { return gate.phase(); }
     static boolean waiting(InputConstants.Key key) { return devices.waiting(key); }
 
@@ -54,25 +83,39 @@ public final class ZoneInputRouter {
         return session.isEmpty() ? null : new ZonePlayGate.Id(UUID.fromString(session), epoch, interaction);
     }
 
-    static boolean opening(ZonePlayGate.Id id) {
-        if (id == null || !gate.begin(id)) return false;
+    static boolean opening(ZonePlayGate.Id id) { return opening(id, false); }
+
+    static boolean opening(ZonePlayGate.Id id, boolean placing) {
+        if (id == null || !gate.begin(id, placing)) return false;
         relocked = false;
-        wipe(Minecraft.getInstance());
+        if (!placing) wipe(Minecraft.getInstance());
         return true;
     }
 
     static boolean screenOpened(ZonePlayGate.Screen screen) {
         if (screen.id().interaction() == null || !screen.id().equals(gate.id())) return false;
+        boolean fromPlay = gate.placing();
         gate.opening(screen);
-        return gate.phase() == ZonePlayGate.Phase.OPEN;
+        if (!gate.showing(screen)) return false;
+        if (fromPlay) wipe(Minecraft.getInstance());
+        ZoneHeldUse.screenOpened(screen.id().interaction(),screen.menu());
+        return true;
+    }
+
+    static void screenLost(ZonePlayGate.Screen screen) {
+        gate.closed(screen);
+        remoteUi = null;
     }
 
     static void disconnect() {
+        ZoneHeldUse.detach();
+        ZoneCrossInteraction.cancelDig();
         gate.clear();
         remoteUi = null;
         mode = Mode.LOCAL_PLAY;
+        background = false;
         relocked = false;
-        use = attack = null;
+        attack = null;
         cursor.invalidate();
         Arrays.fill(movementScans, 0);
         ZoneHeldKeys.clearDevice();
@@ -81,15 +124,42 @@ public final class ZoneInputRouter {
 
     static void screenClosing() { gate.closing(); }
     static void screenClosed(ZonePlayGate.Screen screen) { gate.closed(screen); }
-    static void returned(ZonePlayGate.Id id, int menu) { if (id != null) gate.returned(id, menu); }
+    static void returned(ZonePlayGate.Id id, int menu) {
+        if (id==null) return;
+        if (id.equals(gate.id()) && gate.placing()) discardUseClicks();
+        ZoneHeldUse.returned(id.interaction());
+        gate.returned(id,menu);
+    }
 
-    static void tick() { gate.tick(); }
+    static void tick() {
+        gate.tick();
+        var mc=Minecraft.getInstance();
+        if (mc.player!=null && ZoneHeldUse.tracking())
+            ZoneHeldUse.poll(mc.options.keyUse.isDown(),playFocused(mc),remoteUi!=null,useKeys(mc));
+        ZoneCrossInteraction.tickDigInput();
+    }
+
+    static ZoneHeldUse.Keys useKeys(Minecraft mc) {
+        var input=mc.player.input;
+        int movement=(input.up?1:0)|(input.down?2:0)|(input.left?4:0)|(input.right?8:0)|(input.jumping?16:0);
+        long window=mc.getWindow().getWindow();
+        int mods=modifier(window,GLFW_KEY_LEFT_SHIFT,GLFW_KEY_RIGHT_SHIFT,GLFW_MOD_SHIFT)
+            | modifier(window,GLFW_KEY_LEFT_CONTROL,GLFW_KEY_RIGHT_CONTROL,GLFW_MOD_CONTROL)
+            | modifier(window,GLFW_KEY_LEFT_ALT,GLFW_KEY_RIGHT_ALT,GLFW_MOD_ALT)
+            | modifier(window,GLFW_KEY_LEFT_SUPER,GLFW_KEY_RIGHT_SUPER,GLFW_MOD_SUPER);
+        return new ZoneHeldUse.Keys(movement,mods);
+    }
+
+    private static int modifier(long window,int left,int right,int bit) {
+        return glfwGetKey(window,left)==GLFW_PRESS || glfwGetKey(window,right)==GLFW_PRESS ? bit : 0;
+    }
 
     static void localScreenTransition(Minecraft client) { wipe(client); }
 
     private static void wipe(Minecraft client) {
+        ZoneHeldUse.clearTurns();
         devices.fence();
-        use = attack = null;
+        attack = null;
         cursor.invalidate();
         ZoneNativeInput.resetDeviceTransition();
         KeyMapping.releaseAll();
@@ -100,29 +170,48 @@ public final class ZoneInputRouter {
         Arrays.fill(movementScans, 0);
     }
 
+    static ZonePlayGate.Edge nextEdge() { return new ZonePlayGate.Edge(cursor.generation(), ++localEdge); }
+
     static ZonePlayGate.Edge consumeEdge(boolean attacking) {
         if (attacking) {
             var edge = attack;
             attack = null;
             return edge;
         }
-        var edge = use;
-        use = null;
-        return edge;
+        // Each actual startUseItem dispatch (press or vanilla repeat) owns one id.
+        return nextEdge();
     }
 
-    private static void edge(KeyMapping binding, ZonePlayGate.Edge edge) {
-        var options = Minecraft.getInstance().options;
-        if (binding == options.keyUse) use = edge;
-        if (binding == options.keyAttack) attack = edge;
+    private static void discardUseClicks() {
+        var mc=Minecraft.getInstance();
+        if (mc!=null && mc.options!=null) ZoneHeldKeys.clearClicks(mc.options.keyUse);
+    }
+
+    public static boolean canConsumeUse() {
+        if (!gate.placing() && !ZoneNativeInput.pending()) return true;
+        discardUseClicks();
+        return false;
+    }
+
+    public static boolean canRepeatUse() {
+        return !ZoneNativeInput.pending() && ZoneHeldUse.canRepeat(gate.placing());
+    }
+
+    public static boolean consumeUse(KeyMapping key) {
+        return canConsumeUse() && key.consumeClick();
+    }
+
+    public static boolean repeatUse(KeyMapping key) {
+        return canRepeatUse() && key.isDown();
+    }
+
+    private static boolean heldUsePress(Minecraft client, InputConstants.Key key, int scan, int action, int modifiers) {
+        return action == GLFW_PRESS && gate.placing() && remoteUi == null && playFocused(client)
+            && bindings(List.of(client.options.keyUse), key, scan, modifiers) != 0;
     }
 
     private static void localEdge(Minecraft client, InputConstants.Key key, int scan, int modifiers) {
-        var bindings = List.of(client.options.keyUse, client.options.keyAttack);
-        long matches = bindings(bindings, key, scan, modifiers);
-        if (matches == 0) return;
-        var edge = new ZonePlayGate.Edge(cursor.generation(), ++localEdge);
-        for (int i = 0; i < bindings.size(); i++) if ((matches & 1L << i) != 0) edge(bindings.get(i), edge);
+        if (bindings(List.of(client.options.keyAttack), key, scan, modifiers) != 0) attack = nextEdge();
     }
 
     static Mode mode(boolean ui) { return ui ? Mode.REMOTE_UI : Mode.LOCAL_PLAY; }
@@ -136,8 +225,28 @@ public final class ZoneInputRouter {
     }
 
     static void pump(Minecraft client) {
+        if (client.level == null) {
+            background = false;
+            if (inWorld) {
+                inWorld = false;
+                ZoneRemoteUi.detach();
+                disconnect();
+                devices.clear();
+                ZoneMouseBaseline.clearButtons(client.mouseHandler);
+                if (client.mouseHandler.isMouseGrabbed()) client.mouseHandler.releaseMouse();
+            }
+            return;
+        }
+        inWorld = true;
+        boolean rear = ZoneFramePresenter.blocksInput();
+        if (rear && !background) {
+            wipe(client);
+            ZoneHeldKeys.clearDevice();
+            if (client.mouseHandler.isMouseGrabbed()) client.mouseHandler.releaseMouse();
+        }
+        background = rear;
         var id = gate.id();
-        if (id != null && (!id.session().toString().equals(AutoRuntime.activeSessionId()) || client.level == null)) {
+        if (id != null && !id.session().toString().equals(AutoRuntime.activeSessionId())) {
             gate.clear();
             remoteUi = null;
             relocked = false;
@@ -149,12 +258,18 @@ public final class ZoneInputRouter {
             Nexus.bridge().diagnostics.put("zoneInputRoute", next.name());
         }
         if (gate.canRelock() && remoteUi == null && client.screen == null) {
-            if (!authority()) gate.baselineReady();
+            if (rear || !authority()) gate.baselineReady();
             else if (playFocused(client) && !relocked) {
                 wipe(client);
                 relocked = true;
                 cursor.relock();
                 if (!client.mouseHandler.isMouseGrabbed()) client.mouseHandler.grabMouse();
+                ZoneNativeInput.resumeMovement(client);
+                var bindings = ZoneHeldKeys.movement(client.options);
+                for (int i = 0; i < movementScans.length; i++) {
+                    var binding = bindings.get(i);
+                    if (binding.isDown()) movementScans[i] = scanCode(binding.getKey());
+                }
             } else if (relocked && !cursor.priming()) gate.baselineReady();
         }
         Nexus.bridge().diagnostics.put("zonePlayPhase", gate.phase().name());
@@ -162,11 +277,18 @@ public final class ZoneInputRouter {
 
     public static boolean key(long window, int key, int scan, int action, int modifiers) {
         var client = Minecraft.getInstance();
-        if (client.getWindow().getWindow() != window) return true;
+        if (client.level == null || client.getWindow().getWindow() != window) return true;
+        if (ZoneNativeUse.dispatching()) return true;
+        if (action==GLFW_RELEASE && remoteUi==null && client.options.keyUse.matches(key,scan)) ZoneHeldUse.releaseKey();
         var code = InputConstants.getKey(key, scan);
         var alias = scan <= 0 ? code : InputConstants.Type.SCANCODE.getOrCreate(scan);
+        boolean rear = ZoneFramePresenter.blocksInput();
+        boolean placement = !rear && (placementInput(client.options, code, scan, action, modifiers)
+            || heldUsePress(client, code, scan, action, modifiers));
         boolean allowed = devices.event(code.equals(alias) ? List.of(code) : List.of(code, alias),
-            action == GLFW_PRESS, action == GLFW_RELEASE, blocked());
+            action == GLFW_PRESS, action == GLFW_RELEASE, blocked() && !placement);
+        // Track releases for the handoff fence, but never route local events into a borrowed Screen.
+        if (rear) return false;
         if (action == GLFW_RELEASE) {
             for (int i = 0; i < movementScans.length; i++) if (movementScans[i] == scan) movementScans[i] = 0;
         } else if (scan > 0 && scan <= 0x1ff && allowed && action == GLFW_PRESS && authority() && playFocused(client)) {
@@ -175,6 +297,7 @@ public final class ZoneInputRouter {
         }
         ZoneNativeInput.key(key, scan, action);
         if (remoteUi != null) return !client.isWindowActive() || !remoteUi.key(key, scan, action, modifiers);
+        if (placement) return allowed && authority();
         if (allowed && action == GLFW_PRESS && tunerPress(client, code, scan, modifiers)) return false;
         if (!WorldAccess.zonePlayerAttached() && WorldAccess.zoneProjection() == null && !blocked()) return allowed;
         if (!authority()) return false;
@@ -199,13 +322,7 @@ public final class ZoneInputRouter {
 
     static boolean matchesScan(KeyMapping binding, int scan) {
         if (scan <= 0 || scan > 0x1ff || binding.isUnbound()) return false;
-        var key = binding.getKey();
-        return switch (key.getType()) {
-            case SCANCODE -> key.getValue() == scan;
-            case KEYSYM -> key.getValue() >= GLFW_KEY_SPACE && key.getValue() <= GLFW_KEY_LAST
-                && glfwGetKeyScancode(key.getValue()) == scan;
-            default -> false;
-        };
+        return scanCode(binding.getKey()) == scan;
     }
 
     static boolean movementDown(KeyMapping binding, int scan) {
@@ -213,6 +330,7 @@ public final class ZoneInputRouter {
     }
 
     static void arrived(Minecraft client, ZoneWindowHandoff.Held held) {
+        background = false;
         wipe(client);
         cursor.relock();
         if (held != null) for (int i = 0; i < movementScans.length; i++) movementScans[i] = held.scans().get(i);
@@ -220,17 +338,29 @@ public final class ZoneInputRouter {
     }
 
     public static boolean character(long window, int codePoint, int modifiers) {
-        if (remoteUi == null) return true;
+        if (remoteUi == null && !ZoneFramePresenter.blocksInput()) return true;
         var client = Minecraft.getInstance();
-        return client.getWindow().getWindow() != window || !client.isWindowActive() || !remoteUi.character(codePoint, modifiers);
+        if (client.level == null || client.getWindow().getWindow() != window) return true;
+        if (ZoneFramePresenter.blocksInput()) return false;
+        return remoteUi == null || !client.isWindowActive() || !remoteUi.character(codePoint, modifiers);
     }
 
     public static boolean button(long window, int button, int action, int modifiers) {
         var client = Minecraft.getInstance();
-        if (client.getWindow().getWindow() != window || button < 0 || button > GLFW_MOUSE_BUTTON_LAST) return true;
+        if (client.level == null || client.getWindow().getWindow() != window || button < 0 || button > GLFW_MOUSE_BUTTON_LAST) return true;
+        if (ZoneNativeUse.dispatching()) return true;
+        if (action==GLFW_RELEASE && remoteUi==null && client.options.keyUse.matchesMouse(button)) ZoneHeldUse.releaseKey();
         var code = InputConstants.Type.MOUSE.getOrCreate(button);
-        boolean allowed = devices.event(List.of(code), action == GLFW_PRESS, action == GLFW_RELEASE, blocked());
+        boolean rear = ZoneFramePresenter.blocksInput();
+        boolean placement = !rear && (placementInput(client.options, code, 0, action, modifiers)
+            || heldUsePress(client, code, 0, action, modifiers));
+        boolean allowed = devices.event(List.of(code), action == GLFW_PRESS, action == GLFW_RELEASE, blocked() && !placement);
+        if (rear) return false;
         if (remoteUi != null) return !client.isWindowActive() || !remoteUi.button(button, action, modifiers);
+        if (placement) {
+            ZoneNativeInput.mouse(button, action);
+            return allowed && authority();
+        }
         if (allowed && action == GLFW_PRESS && tunerPress(client, code, 0, modifiers)) return false;
         if (!WorldAccess.zonePlayerAttached() && WorldAccess.zoneProjection() == null && !blocked()) return allowed;
         if (!authority()) return false;
@@ -243,26 +373,30 @@ public final class ZoneInputRouter {
 
     public static boolean cursor(long window, double x, double y) {
         var client = Minecraft.getInstance();
-        if (client.getWindow().getWindow() != window) return true;
+        if (client.level == null || client.getWindow().getWindow() != window) return true;
+        if (ZoneFramePresenter.blocksInput()) return false;
         if (remoteUi != null) return !client.isWindowActive() || !remoteUi.cursor(x, y);
-        if (cursor.priming() || blocked() && client.screen == null) {
+        if (cursor.priming() || !movementAllowed() && client.screen == null) {
             ZoneMouseBaseline.align(client.mouseHandler, x, y);
             return false;
         }
         return true;
     }
 
-    public static void queueCursor(Minecraft client, Runnable motion) {
+    public static Runnable queueCursor(Runnable motion) {
         long collected = cursor.generation();
-        client.execute(() -> { if (cursor.current(collected)) motion.run(); });
+        return () -> { if (cursor.current(collected)) motion.run(); };
     }
 
-    public static boolean beforeGrab() { return !blocked() || relocked && gate.canRelock() && remoteUi == null; }
+    public static boolean beforeGrab() {
+        if (ZoneNativeUse.dispatching()) return false;
+        return movementAllowed();
+    }
 
     public static void afterGrab(MouseHandler mouse) {
         var client = Minecraft.getInstance();
         for (var binding : client.options.keyMappings)
-            if (blocked() || waiting(binding.getKey())) ZoneHeldKeys.clearBinding(binding);
+            if (resuming() || !movementAllowed() || waiting(binding.getKey())) ZoneHeldKeys.clearBinding(binding);
     }
 
     static void polled() {
@@ -274,21 +408,26 @@ public final class ZoneInputRouter {
         ZoneNativeInput.resetMouseTracking();
     }
 
-    public static boolean turnAllowed() { return authority() && !blocked() && !cursor.priming(); }
+    public static boolean turnAllowed() { return ZoneNativeUse.invokingTurn() || authority() && movementAllowed() && !cursor.priming(); }
 
     public static boolean scroll(long window, double x, double y) {
+        if (ZoneNativeUse.dispatching()) return true;
         var client = Minecraft.getInstance();
-        if (client.getWindow().getWindow() != window) return true;
+        if (client.level == null || client.getWindow().getWindow() != window) return true;
+        if (ZoneFramePresenter.blocksInput()) return false;
         if (remoteUi != null && client.isWindowActive()) return !remoteUi.scroll(x, y);
+        if (client.screen==null && ZoneHeldUse.scroll(x,y)) return false;
         return authority() && (!blocked() || client.screen != null);
     }
 
     public static void turn(LocalPlayer player, double x, double y) {
-        if (turnAllowed()) player.turn(x, y);
+        if (ZoneNativeUse.invokingTurn()) ZoneNativeUse.passed();
+        else if (turnAllowed() && ZoneNativeUse.localTurn(player,x,y)) player.turn(x,y);
     }
 
     public static void focus(Minecraft client, boolean focused) {
         if (focused) return;
+        ZoneHeldUse.releaseKey();
         Arrays.fill(movementScans, 0);
         ZoneHeldKeys.clearDevice();
         if (remoteUi == null && !WorldAccess.zonePlayerAttached() && WorldAccess.zoneProjection() == null) {

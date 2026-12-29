@@ -167,7 +167,7 @@ public final class RealZoneFixture {
         if (action.equals("geometry")) {
             var window = game.getWindow();
             var target = game.getMainRenderTarget();
-            var sync = ZoneLocalSession.frames();
+            var sync = ZoneRenderSession.frames();
             if (sync == null || sync.config() == null) return;
             var config = sync.config();
             var data = diagnostics();
@@ -201,10 +201,11 @@ public final class RealZoneFixture {
         if (action.equals("owner")) {
             var zone = ZoneLocalSession.main();
             if (zone == null) return;
-            var owner = zone.service().callZone("zonePlayerStatus",
-                AtomicFiles.objectOf("playerUuid", game.player.getUUID().toString()), UUID.randomUUID());
-            if (!owner.isJsonObject()) return;
-            var state = owner.getAsJsonObject();
+            if (!(zone.storage() instanceof com.nobodiiiii.nexus.runtime.ZoneStorage.Native storage)
+                    || storage.manifest() == null) return;
+            var state = new com.nobodiiiii.nexus.box.BlockBoxPlayerStore(storage.world(), storage.manifest(),
+                game.player.getUUID()).read();
+            if (state == null) return;
             long epoch = state.get("playerEpoch").getAsLong();
             String scope = state.get("ownerScope").getAsString();
             report(reply, AtomicFiles.objectOf("epoch", epoch, "scope", scope,
@@ -220,7 +221,7 @@ public final class RealZoneFixture {
                 data.addProperty("frameLane", frame.lane());
             }
             for (var trace : crossings.values()) {
-                var committed = trace.get(COMMITTED_DURABLE);
+                var committed = trace.get(COMMITTED);
                 if (committed == null || committed.playerEpoch() != epoch) continue;
                 var detected = trace.get(CROSS_DETECTED);
                 var applied = trace.get(INPUT_APPLIED);
@@ -257,7 +258,7 @@ public final class RealZoneFixture {
         var current = game.screen;
         var view = game.gameRenderer.getMainCamera();
         var stats = Nexus.bridge().diagnostics;
-        var sync = ZoneLocalSession.frames();
+        var sync = ZoneRenderSession.frames();
         var config = sync == null ? null : sync.config();
         var result = AtomicFiles.objectOf("screen", current == null ? "" : current.getClass().getSimpleName(),
             "route", stats.getOrDefault("zoneInputRoute", "LOCAL_PLAY"),
@@ -278,7 +279,7 @@ public final class RealZoneFixture {
     }
 
     private static void rememberMovement(Minecraft game) {
-        var sync = ZoneLocalSession.frames();
+        var sync = ZoneRenderSession.frames();
         if (sync == null || sync.localWindow() == null) return;
         var window = NativeGpuBridge.windowInfo();
         if (window == null) return;
@@ -355,6 +356,11 @@ public final class RealZoneFixture {
         long start = System.nanoTime();
 
         if (witness != null) ZoneFramePresenter.presentDiagnostics = target -> {
+            if (request.has("snapshot") && request.get("snapshot").getAsBoolean() && frames.size() == count / 2) {
+                try (var image = net.minecraft.client.Screenshot.takeScreenshot(target)) {
+                    image.writeToFile(CONTROL.resolve(UUID.fromString(id) + ".png"));
+                } catch (IOException failure) { throw new java.io.UncheckedIOException(failure); }
+            }
             size[0] = target.viewWidth;
             size[1] = target.viewHeight;
             java.util.Arrays.fill(colors, 0);
@@ -436,6 +442,7 @@ public final class RealZoneFixture {
             working = null;
             intervals.sort(Long::compare);
             report(reply, AtomicFiles.objectOf("mode", mode, "width", size[0], "height", size[1], "count", intervals.size(),
+                "intervalsNs", new com.google.gson.Gson().toJsonTree(intervals),
                 "p50FrameMs", intervals.isEmpty() ? 0 : percentile(intervals, .5),
                 "p95FrameMs", intervals.isEmpty() ? 0 : percentile(intervals, .95),
                 "skippedSwaps", missing[0], "modeChanges", missing[1], "frames", frames,
@@ -483,7 +490,7 @@ public final class RealZoneFixture {
     }
 
     private static void rememberTimeline() {
-        var sync = ZoneLocalSession.frames();
+        var sync = ZoneRenderSession.frames();
         var timeline = sync == null ? null : sync.timeline();
         if (timeline == null) return;
         for (var event : timeline.snapshot()) {
@@ -620,6 +627,13 @@ public final class RealZoneFixture {
                 if (newer == null || newer == Items.AIR) throw new IOException("Fixture item unavailable in main");
                 player.getInventory().setItem(7, new ItemStack(newer, 3));
                 player.connection.teleport(2.5, 64, 9.5, 90, 15);
+            }
+            case "glassWitness" -> {
+                for (int z = 12; z <= 14; z++) for (int y = 64; y <= 66; y++) {
+                    level.setBlockAndUpdate(new BlockPos(-3, y, z), Blocks.SEA_LANTERN.defaultBlockState());
+                    level.setBlockAndUpdate(new BlockPos(-1, y, z),
+                        (request.get("tinted").getAsBoolean() && z == 13 ? Blocks.CYAN_STAINED_GLASS : Blocks.AIR).defaultBlockState());
+                }
             }
             case "mob" -> {
                 var existing = witnessMob == null ? null : level.getEntity(witnessMob);

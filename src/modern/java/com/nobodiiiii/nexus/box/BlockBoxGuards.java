@@ -1,9 +1,10 @@
 package com.nobodiiiii.nexus.box;
 
+import com.nobodiiiii.nexus.MovingPlots;
 import com.nobodiiiii.nexus.zone.ZoneBounds;
 import net.minecraft.core.BlockPos;
-import net.minecraft.core.Direction;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.level.Level;
 
 import java.util.List;
 
@@ -15,13 +16,14 @@ public final class BlockBoxGuards {
         return special == bounds.ownsBlock(pos.getX(), pos.getY(), pos.getZ());
     }
 
+    public static boolean owns(Level level, ZoneBounds bounds, boolean special, BlockPos pos) {
+        return owns(bounds, special, pos) || special
+            && MovingPlots.localColumn(level, bounds, pos.getX() >> 4, pos.getZ() >> 4);
+    }
+
     public static boolean permitsWrite(ServerLevel level, BlockPos pos) {
         var session = BlockBoxWorldStore.session(level);
         return session == null || session.permitsWrite(pos);
-    }
-
-    public static boolean permitsFlow(ServerLevel level, BlockPos from, BlockPos to) {
-        return permitsWrite(level, from) && permitsWrite(level, to);
     }
 
     public static void filterExplosion(ServerLevel level, BlockPos origin, List<BlockPos> affected) {
@@ -30,13 +32,5 @@ public final class BlockBoxGuards {
             if (!session.permitsWrite(origin)) affected.clear();
             else affected.removeIf(pos -> !session.permitsWrite(pos));
         }
-    }
-
-    public static boolean permitsPiston(ServerLevel level, Direction movement, List<BlockPos> push, List<BlockPos> destroy) {
-        var session = BlockBoxWorldStore.session(level);
-        if (session == null) return true;
-        for (var pos : destroy) if (!session.permitsWrite(pos)) return false;
-        for (var pos : push) if (!session.permitsWrite(pos) || !session.permitsWrite(pos.relative(movement))) return false;
-        return true;
     }
 }

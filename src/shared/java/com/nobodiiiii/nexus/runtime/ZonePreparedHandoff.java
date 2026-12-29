@@ -98,7 +98,7 @@ public final class ZonePreparedHandoff {
         public Receipt {
             Objects.requireNonNull(crossing);
             requireHash(snapshotHash);
-            if (newEpoch < 2 || finalInputSeq < 0) throw new IllegalArgumentException("Invalid durable crossing receipt");
+            if (newEpoch < 2 || finalInputSeq < 0) throw new IllegalArgumentException("Invalid crossing receipt");
         }
 
         public boolean matches(TargetPrepared prepared) {

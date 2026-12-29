@@ -1,0 +1,23 @@
+{
+  "schema": 2,
+  "id": "pack:terrain",
+  "allowLossy": false,
+  "identities": {
+    "pack:white_marble": [
+      { "version": "1.7.10", "block": "example_a:stone", "meta": 3 },
+      { "version": "1.20.1", "block": "example_b:white_marble" }
+    ]
+  },
+  "rules": [
+    {
+      "id": "pack:deepslate_to_stone",
+      "priority": 100,
+      "mode": "fallback",
+      "safety": "lossy",
+      "from": { "version": "1.20.1", "block": "minecraft:deepslate" },
+      "to": { "version": "1.7.10", "block": "minecraft:stone", "meta": 0 },
+      "drop": { "axis": ["x", "y", "z"] },
+      "loss": ["block_identity", "property.axis"]
+    }
+  ]
+}

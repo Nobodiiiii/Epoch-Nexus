@@ -16,7 +16,7 @@ public final class ZoneTunerPlan {
     private final ZoneBounds bounds;
     private final ChunkKey here, clicked;
     private ChunkKey selectedColumn;
-    private boolean resolved, columnMode;
+    private boolean resolved;
     private List<Target> choices = List.of();
     private Target selected;
     private String problem = "epoch_nexus.tuner.loading";
@@ -38,6 +38,10 @@ public final class ZoneTunerPlan {
             else if (clicked != null && view.columns().contains(clicked)) selectedColumn = clicked;
         }
         resolved = true;
+        if (!releasing() && !ZonePanelState.creationEnabled(bounds)) {
+            problem = "epoch_nexus.gui.disabled";
+            return;
+        }
         choices = view.targets().stream().filter(t -> (t.ready() || releasing()) &&
             (view.boundTarget().isEmpty() || view.boundTarget().equals(t.id()))).toList();
         selected = choices.stream().filter(t -> selected != null && t.id().equals(selected.id())).findFirst().orElse(null);
@@ -45,15 +49,20 @@ public final class ZoneTunerPlan {
         problem = "";
         var box = view.box();
         if (existing != null) {
-            if (box == null || !existing.equals(box.id()) || box.bounds().parts().stream()
-                .noneMatch(p -> p.writeGeometry().equals(bounds.writeGeometry()))) problem = "epoch_nexus.tuner.changed";
+            if (box == null || !existing.equals(box.id()) || (bounds.isGeneratedPart()
+                    ? !box.bounds().generated().contains(bounds.minChunkX, bounds.minChunkZ)
+                    : box.bounds().terrain().parts().stream().noneMatch(p -> p.writeGeometry().equals(bounds.writeGeometry()))))
+                problem = "epoch_nexus.tuner.changed";
         } else if (selectedColumn != null) {
             if (!view.columns().contains(selectedColumn)) problem = "epoch_nexus.tuner.changed";
-        } else if (!view.columns().isEmpty() && here == null) problem = "epoch_nexus.tuner.columns";
+        } else if (!view.columns().isEmpty()) problem = "epoch_nexus.tuner.columns";
         else if (box != null) {
-            var parts = new ArrayList<>(box.bounds().parts());
+            var parts = new ArrayList<>(box.bounds().terrain().parts());
             parts.add(bounds);
-            try { ZoneBounds.union(parts); }
+            try {
+                var alreadyOwned = box.bounds().cells().inside(bounds);
+                ZoneBounds.union(parts).withGenerated(box.bounds().generated()).withCells(box.bounds().cells().subtract(alreadyOwned));
+            }
             catch (IllegalArgumentException invalid) { problem = invalid.getMessage(); }
         }
         if (box != null && (box.creating() || "UNLOCKING".equals(box.phase()))) {
@@ -64,7 +73,6 @@ public final class ZoneTunerPlan {
             else problem = "epoch_nexus.gui.box_phase." + box.phase();
         }
         if (problem.isEmpty() && choices.isEmpty() && !releasing()) problem = "epoch_nexus.tuner.discover";
-        columnMode = !view.columns().isEmpty();
     }
 
     public boolean releasing() { return existing != null || selectedColumn != null; }
@@ -81,7 +89,7 @@ public final class ZoneTunerPlan {
         if (existing != null) return new Action("releasePart", null, existing.toString(), bounds, request);
         if (selectedColumn != null) return new Action("unlock", selectedColumn, "");
         if (selected == null) return null;
-        if (columnMode) return new Action("create", here, selected.id());
+        if (here != null) return Action.column(here, selected.id(), selected.version(), request);
         return new Action("createBox", null, selected.id(), bounds, request);
     }
 }

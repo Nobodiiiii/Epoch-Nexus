@@ -2,6 +2,9 @@ package com.nobodiiiii.nexus.protocol;
 
 /** GPU offer on the authenticated frame-control link. */
 public final class TransportHello {
+    /** GPU layout generation shared by TCP offers and SHM SCENE notices. */
+    public static final int FRAME_VERSION = 5;
+
     public enum Backend {
         EXT(1), WGL(2);
 

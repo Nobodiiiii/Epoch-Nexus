@@ -32,7 +32,7 @@ public final class JukeboxPayloads {
             if (clock != payload && (clock.keys().size() != 2 || !clock.has(START) || !clock.has(TICKS))) return false;
             boolean playing = nativeClock && playing(payload);
             long start = counter(clock, START), ticks = counter(clock, TICKS);
-            boolean supportsPlayback = "1.20.1".equals(target);
+            boolean supportsPlayback = GameVersion.supports(target, GameVersion.Feature.JUKEBOX_PLAYBACK);
             if (playing && (!supportsPlayback || !payload.has("RecordItem") || start < 0 || ticks < start)) return false;
 
             forge.remove(CLOCK);

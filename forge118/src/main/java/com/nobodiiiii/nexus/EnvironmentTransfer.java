@@ -43,10 +43,11 @@ final class EnvironmentTransfer {
   catch(IOException failure){java.util.logging.Logger.getLogger("Nexus").log(java.util.logging.Level.WARNING,"Cannot persist the player death location",failure);}
  }
  private static void clearPlayerEffects(Object entity){
-  if(!(entity instanceof ServerPlayer) || !WorldAccess.mayPublish() || System.getProperty("nexus.ipcAuthority") == null)return;
-  MinecraftServer server=((ServerPlayer)entity).getServer();
+  if(!(entity instanceof ServerPlayer player) || !WorldAccess.mayPublish() || System.getProperty("nexus.ipcAuthority") == null
+      || !StreamingWorld.checkpointPlayer(player))return;
+  MinecraftServer server=player.getServer();
   try {WorldExtras.clearPlayerEffects(carryPath(server));}
-  catch(IOException failure){java.util.logging.Logger.getLogger("Nexus").log(java.util.logging.Level.WARNING,"Cannot persist the player effect edit",failure);}
+  catch(IOException failure){NexusLog.WARNING.log("Cannot persist the player effect edit",failure);}
  }
  static Path carryPath(MinecraftServer server) {
    return carryPath(Path.of(System.getProperty("nexus.ipcAuthority")), System.getProperty("nexus.instanceId"));
@@ -101,6 +102,7 @@ final class EnvironmentTransfer {
    }
   }
   for(String key:PlayerCompatibility.FIELDS)if(raw.contains(key))out.put(key,raw.get(key).copy());
+  out.put("EnderItems",ModernItems.inventory(p.getEnderChestInventory(),ItemTransfer.destination(p.getCommandSenderWorld()),false));
   out.putInt("playerGameType",p.gameMode.getGameModeForPlayer().getId());
   names(out,false);return out;
  }
@@ -140,7 +142,12 @@ final class EnvironmentTransfer {
   for(String key:Arrays.asList("ActiveEffects","Attributes","EnderItems"))if(tag.contains(key)&&((ListTag)tag.get(key)).size()!=tag.getList(key,10).size())throw new IOException("Player list entries must be compounds: "+key);
   if(tag.contains("abilities")&&!tag.contains("abilities",10))throw new IOException("Invalid abilities");
   CompoundTag abilities=tag.getCompound("abilities");for(String key:Arrays.asList("walkSpeed","flySpeed"))if(abilities.contains(key)&&(!abilities.contains(key,99)||!Double.isFinite(abilities.getDouble(key))||abilities.getDouble(key)<0))throw new IOException("Invalid ability speed");
-  if(tag.contains("Motion")){ListTag motion=tag.getList("Motion",6);if(motion.size()!=3)throw new IOException("Motion must contain three doubles");for(int n=0;n<3;n++)if(!Double.isFinite(motion.getDouble(n))||Math.abs(motion.getDouble(n))>10)throw new IOException("Motion exceeds native range");}
+  if(tag.contains("Motion")){
+   ListTag motion=tag.getList("Motion",6);
+   if(motion.size()!=3)throw new IOException("Motion must contain three doubles");
+   // Entity.load resets excessive finite components independently on native restore.
+   for(int n=0;n<3;n++)if(!Double.isFinite(motion.getDouble(n)))throw new IOException("Non-finite player motion");
+  }
   if(tag.getDouble("foodLevel")<0||tag.getDouble("foodLevel")>20||tag.getDouble("foodSaturationLevel")<0||tag.getDouble("foodExhaustionLevel")<0||tag.getDouble("AbsorptionAmount")<0||tag.getDouble("FallDistance")<0)throw new IOException("Invalid hunger/absorption/fall state");
  }
  static List<CompoundTag> projectPlayerEffects(String text)throws IOException{
@@ -160,7 +167,7 @@ final class EnvironmentTransfer {
   ListTag ender=canonical.getList("EnderItems",10);Set<Integer> slots=new HashSet<>();
   for(int n=0;n<ender.size();n++){CompoundTag stack=ender.getCompound(n);int slot=stack.getByte("Slot")&255;if(slot>=27||!slots.add(slot))throw new IOException("Invalid ender chest slot");}
   ender=ItemTransfer.decodeList(ender,ItemTransfer.destination(p.getCommandSenderWorld()));
-  Nexus.validateInventory(ender);
+  Nexus.validateInventory(ender,p.getEnderChestInventory());
   CompoundTag nativeTag=TagParser.parseTag(PlayerCompatibility.projectPlayer(text,true,true));nativeTag.put("EnderItems",ender);names(nativeTag,true);
   ListTag effects=new ListTag();
   for(CompoundTag effect:projectPlayerEffects(canonical.toString()))effects.add(effect);

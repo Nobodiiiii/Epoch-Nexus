@@ -1,7 +1,10 @@
 package com.nobodiiiii.nexus;
 
+import com.nobodiiiii.nexus.bridge.RuntimeDiagnostics.Count;
+import com.nobodiiiii.nexus.bridge.RuntimeDiagnostics.Hook;
 import com.nobodiiiii.nexus.box.BlockBoxGuards;
 import com.nobodiiiii.nexus.box.BlockBoxWorldStore;
+import com.nobodiiiii.nexus.box.ZoneProxyBlock;
 import com.nobodiiiii.nexus.bridge.ChunkKey;
 import com.nobodiiiii.nexus.bridge.ChunkStore;
 import com.nobodiiiii.nexus.bridge.WorldAccess;
@@ -11,6 +14,8 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.SectionPos;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ChunkHolder;
+import net.minecraft.server.level.ChunkMap;
 import net.minecraft.server.level.ServerChunkCache;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
@@ -27,8 +32,10 @@ import net.minecraft.world.level.Level;
 import net.minecraft.world.level.LevelAccessor;
 import net.minecraft.world.level.ServerLevelAccessor;
 import net.minecraft.world.level.block.entity.HopperBlockEntity;
+import net.minecraft.world.level.block.entity.TickingBlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.chunk.storage.ChunkSerializer;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.Vec3;
 
@@ -70,14 +77,40 @@ public final class ZoneTicketManager implements AutoCloseable {
 
     @Retention(RetentionPolicy.RUNTIME)
     @Target(ElementType.METHOD)
+    public @interface NativeSchedulerFence {}
+
+    @Retention(RetentionPolicy.RUNTIME)
+    @Target(ElementType.METHOD)
+    public @interface NativeHeightmapFence {}
+
+    @Retention(RetentionPolicy.RUNTIME)
+    @Target(ElementType.METHOD)
+    public @interface NativeChunkLoad {}
+
+    @Retention(RetentionPolicy.RUNTIME)
+    @Target(ElementType.METHOD)
+    public @interface NativeChunkSave {}
+
+    @Retention(RetentionPolicy.RUNTIME)
+    @Target(ElementType.METHOD)
     public @interface NativeContainerLookupFence {}
 
     @Retention(RetentionPolicy.RUNTIME)
     @Target(ElementType.METHOD)
     public @interface NativeEntityFence {}
 
+    @Retention(RetentionPolicy.RUNTIME)
+    @Target(ElementType.METHOD)
+    public @interface NativeLightTracking {}
+
+    @Retention(RetentionPolicy.RUNTIME)
+    @Target(ElementType.METHOD)
+    public @interface NativeFeedback {}
+
     private static final TicketType<ChunkPos> RESIDENT = TicketType.create("nexus_zone_resident", Comparator.comparingLong(ChunkPos::toLong));
     private static final TicketType<ChunkPos> PREPARE = TicketType.create("nexus_zone_prepare", Comparator.comparingLong(ChunkPos::toLong));
+    static boolean ownsTicket(TicketType<?> type) { return type==RESIDENT || type==PREPARE; }
+
     private static final ConcurrentHashMap<MinecraftServer, ZoneTicketManager> SCOPES = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<MinecraftServer, ZoneClimate> PREVIEW_CLIMATE = new ConcurrentHashMap<>();
     private final ServerLevel level;
@@ -85,6 +118,12 @@ public final class ZoneTicketManager implements AutoCloseable {
     private volatile ZoneBounds bounds;
     private final Map<Entity, Vec3> startingPositions = new IdentityHashMap<>();
     private volatile boolean simulating;
+    ModernDrops drops;
+
+    static ModernDrops drops(ServerLevel level) {
+        var manager = SCOPES.get(level.getServer());
+        return manager != null && level == manager.level ? manager.drops : null;
+    }
     private ZoneClimate climate;
     private ZoneMirrorRefresh mirrors;
 
@@ -103,15 +142,14 @@ public final class ZoneTicketManager implements AutoCloseable {
     static ZoneTicketManager install(ServerLevel level, ZoneBounds bounds, boolean special, boolean simulating, ZoneViewChannel channel) {
         if (level.dimension() != Level.OVERWORLD || !level.getServer().isSameThread())
             throw new IllegalStateException("Zone residency requires the overworld server thread");
-        if (!hasFence(ServerLevel.class, NativeTickFence.class) || !hasFence(ServerLevel.class, NativeEntityFence.class)
-            || !hasFence(LevelChunk.class, NativeMutationFence.class) || !hasFence(LevelChunk.class, NativeTileLookupFence.class)
-            || !hasFence(LevelChunk.class, NativeTileTickFence.class) || !hasFence(HopperBlockEntity.class, NativeContainerLookupFence.class))
-            throw new IllegalStateException("Zone residency requires the native column, entity and block-entity fences");
+        requireWorldFences();
+        if (!hasFence(ChunkMap.class, NativeChunkLoad.class) || !hasFence(ChunkSerializer.class, NativeChunkSave.class))
+            throw new IllegalStateException("缺少原生区块读取或保存挂接，无法启动时区投影");
         ZoneTicketManager manager = new ZoneTicketManager(level, bounds, special, simulating);
         if (SCOPES.putIfAbsent(level.getServer(), manager) != null) throw new IllegalStateException("Zone residency already installed");
         try {
             manager.replaceTickets(Set.of(), manager.tickets(bounds, simulating));
-            if (channel != null) manager.climate = new ZoneClimate(level, special, channel);
+            if (ZoneClimate.ENABLED && channel != null) manager.climate = new ZoneClimate(level, special, channel);
             if (!special) stopMainPreview(level.getServer());
         } catch (RuntimeException | Error failure) {
             try { manager.close(); }
@@ -121,12 +159,80 @@ public final class ZoneTicketManager implements AutoCloseable {
         return manager;
     }
 
+    static boolean inspectFences() {
+        Hook.PICK_ITEM.bound(hasFence(BlockState.class,ModernPick.Bound.class));
+        Hook.LIGHT_TRACKING.bound(hasFence(ChunkHolder.class, NativeLightTracking.class));
+        if (Features.FEEDBACK_SOUND || Features.FEEDBACK_EVENT)
+            Hook.FEEDBACK.bound(hasFence(net.minecraft.server.players.PlayerList.class, NativeFeedback.class));
+        else Hook.FEEDBACK.disabled();
+        // Inspect every binding, including when an earlier one is missing.
+        return Hook.BLOCK_TICK.bound(hasFence(ServerLevel.class, NativeTickFence.class))
+            & Hook.ENTITY_TICK.bound(hasFence(ServerLevel.class, NativeEntityFence.class))
+            & Hook.MUTATION.bound(hasFence(LevelChunk.class, NativeMutationFence.class))
+            & Hook.TILE_LOOKUP.bound(hasFence(LevelChunk.class, NativeTileLookupFence.class))
+            & tileTickFenced()
+            & Hook.CONTAINER.bound(hasFence(HopperBlockEntity.class, NativeContainerLookupFence.class));
+    }
+
+    private static boolean tileTickFenced() {
+        return Hook.TILE_TICK.bound(hasFence(LevelChunk.class, NativeTileTickFence.class)
+            && Arrays.stream(LevelChunk.class.getDeclaredClasses())
+                .anyMatch(type -> TickingBlockEntity.class.isAssignableFrom(type) && hasFence(type, NativeTileTickFence.class)));
+    }
+
+    public static void requireWorldFences() {
+        ModernPlatform.checkCapabilities();
+        if (!inspectFences()) {
+            if (!tileTickFenced())
+                throw new IllegalStateException("缺少方块实体逐格写权检查，无法挂载时区 (LevelChunk.isTicking / BlockEntityTicker.tick)");
+            throw new IllegalStateException("Zone residency requires the native column, entity and block-entity fences");
+        }
+        if (!hasFence(ServerLevel.class, NativeSchedulerFence.class))
+            throw new IllegalStateException("缺少方块或流体计划刻迁移保护，无法挂载时区 (LevelTicks.tick)");
+        if (!hasFence(ChunkSerializer.class, NativeHeightmapFence.class))
+            throw new IllegalStateException("缺少原生高度图重建保护，无法挂载时区 (Heightmap.primeHeightmaps)");
+    }
+
+    // canTick is also used for internal ownership reads. Only count the transformed game call.
+    public static void nativeTickEntered() { Hook.BLOCK_TICK.entered(); }
+
     static boolean hasFence(Class<?> owner, Class<? extends Annotation> fence) {
         return Arrays.stream(owner.getDeclaredMethods()).anyMatch(method -> method.isAnnotationPresent(fence));
     }
 
     /** Native tick ranges still apply. Neighbor residency grants no simulation right. */
     public static boolean canTick(ServerLevel level, long column) {
+        var box = BlockBoxWorldStore.session(level);
+        if (box != null && !box.archived()) {
+            var manifest = box.manifest();
+            int cx = ChunkPos.getX(column), cz = ChunkPos.getZ(column);
+            if (manifest.bounds().wholeColumnAt(cx,cz))
+                return !WorldAccess.closing() && manifest.ticksWholeColumn(box.special(),cx,cz);
+            // A plot ticket reaches adjacent columns too. Keep their native
+            // queues intact until a real material binding grants simulation.
+            if (TerrainGeneration.remoteStorage(box,cx,cz) && box.materialColumn(cx,cz)==null
+                    && !manifest.bounds().ownsColumn(cx,cz)) return false;
+        }
+        return columnPermits(level, column);
+    }
+
+    private static long columnAt(BlockPos pos) {
+        return ChunkPos.asLong(SectionPos.blockToSectionCoord(pos.getX()), SectionPos.blockToSectionCoord(pos.getZ()));
+    }
+
+    /** LayerLightSectionStorage.updateSectionStatus allocates light for a section and
+     * its 26 neighbours. Anywhere foreign ownership can alter light (boundary or interior
+     * foreign columns, plus recently released columns), the client cannot reconstruct those
+     * layers from local block changes alone, including changes in an empty column. */
+    public static boolean borderOnlyLight(LevelChunk chunk) {
+        Hook.LIGHT_TRACKING.entered();
+        if (!(chunk.getLevel() instanceof ServerLevel level)) return true;
+        if (!ModernOptics.needsFullLightBroadcast(level, chunk)) return true;
+        com.nobodiiiii.nexus.bridge.RuntimeDiagnostics.Count.WORLD_BOUNDARY_LIGHT_QUERIES.hit();
+        return false;
+    }
+
+    private static boolean columnPermits(ServerLevel level, long column) {
         if (SCOPES.isEmpty()) return true;
         ZoneTicketManager scope = SCOPES.get(level.getServer());
         if (scope == null) return true;
@@ -146,7 +252,9 @@ public final class ZoneTicketManager implements AutoCloseable {
     }
 
     static boolean stripMirrorObjects(ServerLevel level, ChunkPos position, CompoundTag tag) {
-        if (canTick(level, position.toLong())) return false;
+        // An Anvil projection is persistent, including proxy balances and local scheduled work.
+        // Only a disposable streaming mirror can discard these tags.
+        if (!hasZone(level) || canTick(level, position.toLong())) return false;
         tag.remove("block_ticks");
         tag.remove("fluid_ticks");
         tag.remove("block_entities");
@@ -154,37 +262,67 @@ public final class ZoneTicketManager implements AutoCloseable {
         return true;
     }
 
-    public static boolean canMutate(LevelChunk chunk, BlockPos position) {
+    public static boolean canMutate(LevelChunk chunk, BlockPos position, BlockState state) {
+        Hook.MUTATION.entered();
+        if (SCOPES.isEmpty() && !BlockBoxWorldStore.hasSessions() || !(chunk.getLevel() instanceof ServerLevel level)) return true;
+        var box = BlockBoxWorldStore.session(level);
+        // A projection is local cache storage. It cannot be material for a native
+        // placement or a reason to transfer ownership of another position.
+        if (box != null && state.getBlock() instanceof ZoneProxyBlock) {
+            Count.WORLD_PROXY_DENIED.hit();
+            Count.WORLD_WRITE_DENIED.hit();
+            return false;
+        }
+        // The next instruction dispatches a foreign request. It must return the
+        // owner's result before any local chunk code can run.
+        if (box != null && !box.owns(position) && !box.permitsWrite(position)
+                && ModernTerrain.canForwardChunk(chunk, position)) return true;
+        boolean allowed = box == null ? columnPermits(level, columnAt(position)) : box.singleBlocks().canMutate(position, state);
+        if (!allowed) {
+            Count.WORLD_GUARD_DENIED.hit();
+            Count.WORLD_WRITE_DENIED.hit();
+        }
+        return allowed;
+    }
+
+    public static boolean canReadTile(LevelChunk chunk, BlockPos position, LevelChunk.EntityCreationType mode) {
+        Hook.TILE_LOOKUP.entered();
+        if (!ModernTerrain.nativeCallback(chunk,position)) return false;
+        if (SCOPES.isEmpty() || !(chunk.getLevel() instanceof ServerLevel level)) return true;
+        return mode == LevelChunk.EntityCreationType.IMMEDIATE ? canEditTile(level, position) : nativeStorage(level,position);
+    }
+
+    static boolean nativeStorage(ServerLevel level, BlockPos position) {
+        var box = BlockBoxWorldStore.session(level);
+        return box != null && !box.archived() ? box.nativeStorage(position) : columnPermits(level,columnAt(position));
+    }
+
+    public static boolean canTickTile(LevelChunk chunk, BlockPos position) {
         return SCOPES.isEmpty() && !BlockBoxWorldStore.hasSessions()
             || !(chunk.getLevel() instanceof ServerLevel level) || canEditTile(level, position);
     }
 
-    public static boolean canReadTile(LevelChunk chunk, BlockPos position, LevelChunk.EntityCreationType mode) {
-        if (SCOPES.isEmpty() || !(chunk.getLevel() instanceof ServerLevel level)) return true;
-        return mode == LevelChunk.EntityCreationType.IMMEDIATE ? canEditTile(level, position) : ownsPosition(level, position);
-    }
-
-    public static boolean canTickTile(LevelChunk chunk, BlockPos position) {
-        return canMutate(chunk, position);
+    /** A chunk's ticking range alone does not grant write access to every cell in it. */
+    public static boolean canRunTicker(Level level, BlockPos position) {
+        if (!(level instanceof ServerLevel server)) return true;
+        Hook.TILE_TICK.entered();
+        return SCOPES.isEmpty() && !BlockBoxWorldStore.hasSessions() || canEditTile(server, position);
     }
 
     public static boolean canReadContainer(Level level, double x, double y, double z) {
+        Hook.CONTAINER.entered();
         return SCOPES.isEmpty() && !BlockBoxWorldStore.hasSessions() || !(level instanceof ServerLevel server)
             || canEditTile(server, new BlockPos(Mth.floor(x), Mth.floor(y), Mth.floor(z)));
     }
 
     static boolean canEditTile(ServerLevel level, BlockPos position) {
-        if (BlockBoxWorldStore.hasSessions() && BlockBoxWorldStore.session(level) != null)
-            return BlockBoxGuards.permitsWrite(level, position);
-        return ownsPosition(level, position);
+        var box = BlockBoxWorldStore.session(level);
+        return box == null ? columnPermits(level, columnAt(position)) : box.permitsWrite(position);
     }
 
     static boolean ownsPosition(ServerLevel level, BlockPos position) {
-        if (BlockBoxWorldStore.hasSessions()) {
-            var box = BlockBoxWorldStore.session(level);
-            if (box != null && !box.archived()) return box.owns(position);
-        }
-        return canTick(level, ChunkPos.asLong(SectionPos.blockToSectionCoord(position.getX()), SectionPos.blockToSectionCoord(position.getZ())));
+        var box = BlockBoxWorldStore.session(level);
+        return box != null && !box.archived() ? box.owns(position) : columnPermits(level, columnAt(position));
     }
 
     static boolean controlsClient(MinecraftServer server) {
@@ -192,13 +330,19 @@ public final class ZoneTicketManager implements AutoCloseable {
     }
 
     static boolean hasBox(ServerLevel level) {
-        var box = level == null || !BlockBoxWorldStore.hasSessions() ? null : BlockBoxWorldStore.session(level);
+        var box = BlockBoxWorldStore.session(level);
         return box != null && !box.archived();
     }
 
     static boolean clientOwns(MinecraftServer server, BlockPos position) {
         ZoneTicketManager scope = server == null ? null : SCOPES.get(server);
-        if (scope == null && server != null && hasBox(server.overworld())) return ownsPosition(server.overworld(), position);
+        if (scope == null && server != null && BlockBoxWorldStore.hasSessions()) {
+            var box = BlockBoxWorldStore.session(server.overworld());
+            if (box != null && !box.archived()) {
+                var level = net.minecraft.client.Minecraft.getInstance().level;
+                return level!=null && box.owns(level,position);
+            }
+        }
         return scope == null || scope.bounds.owns(position.getX(), position.getZ()) == scope.special;
     }
 
@@ -220,12 +364,20 @@ public final class ZoneTicketManager implements AutoCloseable {
             : world.getFluidState(position);
     }
 
-    private static boolean remoteMechanicCell(net.minecraft.world.level.BlockGetter world, BlockPos position) {
-        return world instanceof ServerLevel level && (!BlockBoxGuards.permitsWrite(level, position)
-            || hasZone(level) && !ownsPosition(level, position));
+    public static boolean remoteMechanicCell(net.minecraft.world.level.BlockGetter world, BlockPos position) {
+        // Disposable streaming mirrors contain real foreign blocks. Native boxes
+        // resolve each position at the public read instead.
+        return world instanceof ServerLevel level && hasZone(level) && !hasBox(level)
+            && !ownsPosition(level, position);
     }
 
     static boolean rejectBlockUse(ServerPlayer player, BlockHitResult hit) {
+        if (!blockUseBlocked(player, hit)) return false;
+        Count.BLOCK_USE_DENIED.hit();
+        return true;
+    }
+
+    private static boolean blockUseBlocked(ServerPlayer player, BlockHitResult hit) {
         if (!(player.getCommandSenderWorld() instanceof ServerLevel level)) return false;
         var box = BlockBoxWorldStore.session(level);
         if (box != null && !box.archived()) {
@@ -245,6 +397,8 @@ public final class ZoneTicketManager implements AutoCloseable {
 
     static boolean rejectPlacement(net.minecraft.world.entity.player.Player player, InteractionHand hand, BlockHitResult hit,
                                    java.util.function.Predicate<BlockPos> owns) {
+        if (player instanceof ServerPlayer owner && (ZoneItemUse.splitting(player,hand,hit)
+                || ZoneCrossInteraction.placing(owner,hand,hit.getBlockPos()))) return false;
         var stack = player.getItemInHand(hand);
         var server = player.getServer();
         boolean box = server != null && hasBox(server.overworld());
@@ -260,15 +414,35 @@ public final class ZoneTicketManager implements AutoCloseable {
         return new BlockPlaceContext(player, hand, player.getItemInHand(hand), hit).getClickedPos();
     }
 
+    static boolean rejectPickup(ServerPlayer player, net.minecraft.world.entity.item.ItemEntity item) {
+        if (player.getCommandSenderWorld() instanceof ServerLevel level && ZoneCrossInteraction.pickupDuringUse(player,item,level)) {
+            var drops=ModernDrops.current(level);
+            return drops==null || drops.frozen(item) || !ownsPosition(level,item.blockPosition());
+        }
+        return rejectEntityInteraction(player,item);
+    }
+
     static boolean rejectEntityInteraction(ServerPlayer player, Entity target) {
+        if (!entityInteractionBlocked(player, target)) return false;
+        Count.ACTOR_INTERACTION_DENIED.hit();
+        return true;
+    }
+
+    private static boolean entityInteractionBlocked(ServerPlayer player, Entity target) {
+        if (target instanceof net.minecraft.world.entity.item.ItemEntity item && player.getCommandSenderWorld() instanceof ServerLevel level) {
+            var drops = ModernDrops.current(level);
+            if (drops != null && (drops.frozen(item) || !ownsPosition(level, item.blockPosition()))) return true;
+            if (ZoneCrossInteraction.pickingUp(player, item)) return false;
+        }
         return !ZoneCrossInteraction.action(player, target) && !ZoneObserverSession.permitsSimulation(player) || !ZoneObserverSession.permitsSimulation(target)
             || !acceptsAttack(player, target);
     }
 
     static boolean acceptsAttack(Entity source, Entity target) {
         if (!(target.getCommandSenderWorld() instanceof ServerLevel level) || !hasZone(level)) return true;
-        return ownsPosition(level, target.getRootVehicle().blockPosition())
-            && (source == null || ZoneCrossInteraction.action(source, target) || ownsPosition(level, source.getRootVehicle().blockPosition()));
+        return (ownsPosition(level, target.getRootVehicle().blockPosition()) || ModernTerrain.nativeMob(target))
+            && (source == null || ZoneCrossInteraction.action(source, target) || ModernTerrain.nativeMob(source)
+                || ownsPosition(level, source.getRootVehicle().blockPosition()));
     }
 
     void confineEntities() {
@@ -293,11 +467,11 @@ public final class ZoneTicketManager implements AutoCloseable {
 
     static void boundaryDetonate(ServerLevel level, Explosion explosion, List<BlockPos> blocks, List<Entity> entities) {
         if (BlockBoxWorldStore.hasSessions()) {
-            var center = explosion.getPosition();
+            var center = ModernPlatform.center(explosion);
             BlockBoxGuards.filterExplosion(level, new BlockPos(Mth.floor(center.x), Mth.floor(center.y), Mth.floor(center.z)), blocks);
         }
         if (!hasZone(level)) return;
-        var origin = explosion.getPosition();
+        var origin = ModernPlatform.center(explosion);
         boolean owned = ownsPosition(level, new BlockPos(Mth.floor(origin.x), Mth.floor(origin.y), Mth.floor(origin.z)));
         blocks.removeIf(pos -> !owned || !ownsPosition(level, pos));
         entities.removeIf(entity -> !owned || !ownsPosition(level, entity.getRootVehicle().blockPosition())
@@ -305,6 +479,45 @@ public final class ZoneTicketManager implements AutoCloseable {
     }
 
     public static boolean canTickEntity(ServerLevel level, Entity carrier) {
+        Hook.ENTITY_TICK.entered();
+        // A borrowed interaction runs on the target even when the player's feet
+        // are in another column. ServerPlayer.tick gates the individual operations.
+        if (carrier instanceof ServerPlayer player && ZoneCrossInteraction.proxy(player)
+                && ZoneObserverSession.observes(player)) return true;
+        if ((!SCOPES.isEmpty() || BlockBoxWorldStore.hasSessions()) && ModernTerrain.creature(carrier)
+                && (hasZone(level) || hasBox(level))) {
+            var manager = SCOPES.get(level.getServer());
+            if (manager != null && !manager.simulating || WorldAccess.closing()) return false;
+            var box = BlockBoxWorldStore.session(level);
+            var pos = carrier.blockPosition();
+            boolean active = box != null && !box.archived();
+            boolean local = active ? box.owns(pos) : columnPermits(level, columnAt(pos));
+            if (active && local && !box.permitsWrite(pos)) return false;
+            return ModernTerrain.ready(level,carrier,local);
+        }
+        if ((BlockBoxWorldStore.hasSessions() || !SCOPES.isEmpty()) && ModernDrops.stock(carrier)) {
+            var box = BlockBoxWorldStore.session(level);
+            var item = (net.minecraft.world.entity.item.ItemEntity) carrier;
+            if (box != null && !box.archived()) {
+                var bounds = box.manifest().bounds();
+                boolean plot = box.special() && MovingPlots.localColumn(level, bounds, item.getBlockX() >> 4, item.getBlockZ() >> 4);
+                return (plot ? !box.drops().frozen(item) : box.drops().watch(item, bounds))
+                    && box.permitsWrite(item.blockPosition());
+            }
+            var scope = SCOPES.get(level.getServer());
+            if (scope != null && scope.level == level && scope.drops != null && scope.simulating)
+                return scope.drops.watch(item, scope.bounds) && (!scope.special || !WorldAccess.closing());
+        }
+        // Non-living native entities have no handoff. Leave them in their own save while a
+        // different version owns the column. A native mob and its vehicle stay together.
+        if (BlockBoxWorldStore.hasSessions() && !(carrier instanceof Player)) {
+            var box = BlockBoxWorldStore.session(level);
+            if (box != null && !box.archived() && !ModernTerrain.retained(carrier.getRootVehicle())) {
+                var pos = carrier.blockPosition();
+                if (WorldAccess.closing() || !box.owns(pos) || !box.permitsWrite(pos)
+                    || box.special() && !box.live()) return false;
+            }
+        }
         if (SCOPES.isEmpty()) return true;
         if (!ZoneObserverSession.permitsSimulation(carrier)) return false;
         boolean owns = canTick(level, carrier.chunkPosition().toLong());
@@ -325,16 +538,38 @@ public final class ZoneTicketManager implements AutoCloseable {
     }
 
     public static boolean canReadSignal(Object world, BlockPos position) {
-        return !(world instanceof ServerLevel level) || !hasZone(level) || ownsPosition(level, position);
+        return !(world instanceof ServerLevel level) || canEditTile(level, position);
     }
 
-    static boolean canSpawn(LevelAccessor level, double x, double z) {
-        if (SCOPES.isEmpty() || !(level instanceof ServerLevelAccessor accessor)) return true;
-        return canTick(accessor.getLevel(), ChunkPos.asLong(SectionPos.blockToSectionCoord(Mth.floor(x)), SectionPos.blockToSectionCoord(Mth.floor(z))));
+    static boolean canSpawn(LevelAccessor level, double x, double y, double z) {
+        if (SCOPES.isEmpty() && !BlockBoxWorldStore.hasSessions() || !(level instanceof ServerLevelAccessor accessor)) return true;
+        return ownsPosition(accessor.getLevel(), new BlockPos(Mth.floor(x),Mth.floor(y),Mth.floor(z)));
     }
 
-    static boolean canJoin(Level level, Entity entity) {
+    static boolean canJoin(Level level, Entity entity, boolean fromDisk) {
+        if ((!SCOPES.isEmpty() || BlockBoxWorldStore.hasSessions()) && level instanceof ServerLevel server
+                && ModernTerrain.creature(entity) && (hasZone(server) || hasBox(server))) {
+            if (ModernTerrain.nativeMob(entity)) return true;
+            var box = BlockBoxWorldStore.session(server);
+            if (!ownsPosition(server,entity.blockPosition())
+                && !(fromDisk && box != null && !box.archived())) return false;
+            return ModernTerrain.mark(entity);
+        }
+        if ((!SCOPES.isEmpty() || BlockBoxWorldStore.hasSessions()) && level instanceof ServerLevel server
+            && ModernDrops.stock(entity) && server.getServer().isSameThread()) {
+            var drops = ModernDrops.current(server);
+            if (drops != null) {
+                var box = BlockBoxWorldStore.session(server);
+                var scope = SCOPES.get(server.getServer());
+                if (box != null && !box.archived() || scope != null && scope.simulating) {
+                    drops.watch((net.minecraft.world.entity.item.ItemEntity)entity,
+                        box != null && !box.archived() ? box.manifest().bounds() : scope.bounds);
+                    return true;
+                }
+            }
+        }
         return SCOPES.isEmpty() || !(level instanceof ServerLevel server) || entity instanceof Player
+            || fromDisk && ModernTerrain.retained(entity.getRootVehicle())
             || canTick(server, entity.getRootVehicle().chunkPosition().toLong());
     }
 
@@ -352,6 +587,7 @@ public final class ZoneTicketManager implements AutoCloseable {
     }
 
     static void startMainPreview(ServerLevel level, ZoneViewChannel channel) {
+        if (!ZoneClimate.ENABLED) return;
         PREVIEW_CLIMATE.computeIfAbsent(level.getServer(), server -> new ZoneClimate(level, false, channel));
     }
 
@@ -368,6 +604,7 @@ public final class ZoneTicketManager implements AutoCloseable {
     }
 
     void bindClimate(ZoneViewChannel channel) {
+        if (!ZoneClimate.ENABLED) return;
         if (climate != null) climate.stop(false);
         climate = new ZoneClimate(level, special, channel);
     }

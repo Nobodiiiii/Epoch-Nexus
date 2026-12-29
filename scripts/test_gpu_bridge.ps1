@@ -1,6 +1,7 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [string]$Java17Home = $env:NEXUS_JAVA17_HOME,
+    [string]$Java21Home = $env:NEXUS_JAVA21_HOME,
     [string]$LocalMaven = $env:NEXUS_LOCAL_MAVEN,
     [string]$BridgeDirectory
 )
@@ -23,34 +24,32 @@ if (-not (Test-Path -LiteralPath (Join-Path $BridgeDirectory 'META-INF/nexus-nat
 $work = (New-Item -ItemType Directory -Force (Join-Path $root 'build/native/gpu-bridge/fixture')).FullName
 $classes = (New-Item -ItemType Directory -Force (Join-Path $work 'classes')).FullName
 $temp = (New-Item -ItemType Directory -Force (Join-Path $work 'temp')).FullName
-$protocol = (New-Item -ItemType Directory -Force (Join-Path $work 'protocol')).FullName
-$gson = Join-Path $LocalMaven 'com/google/code/gson/gson/2.8.9/gson-2.8.9.jar'
-$dependencies = @($gson)
+$release = (Get-Content -LiteralPath (Join-Path $root VERSION) -Raw).Trim()
+$production = Join-Path $root "build/releases/epoch_nexus-1.20.1-$release.jar"
+$gson = Join-Path $LocalMaven 'com/google/code/gson/gson/2.10/gson-2.10.jar'
+$dependencies = @($production, $gson)
 foreach ($module in 'lwjgl', 'lwjgl-glfw', 'lwjgl-opengl') {
     $dependencies += Join-Path $LocalMaven "org/lwjgl/$module/3.3.1/$module-3.3.1.jar"
 }
 foreach ($jar in $dependencies) {
     if (-not (Test-Path -LiteralPath $jar)) { throw "缺少离线夹具库 $jar" }
 }
-$sources = @(
-    foreach ($source in 'src/shared/java', 'src/modern/java/com/nobodiiiii/nexus/gpu', 'src/audit/gpu/java') {
-        Get-ChildItem -LiteralPath (Join-Path $root $source) -Recurse -File -Filter '*.java' | Select-Object -ExpandProperty FullName
-    }
-)
+$sources = Get-ChildItem -LiteralPath (Join-Path $root 'src/audit/gpu/java') -Recurse -File -Filter '*.java' |
+    Select-Object -ExpandProperty FullName
 function Write-SourceList($Path, [string[]]$Sources) {
     $Sources | ForEach-Object { '"' + $_.Replace('\','/') + '"' } | Set-Content -LiteralPath $Path -Encoding utf8
 }
-$protocolList = Join-Path $work 'protocol.txt'
-Write-SourceList $protocolList @(Get-ChildItem -LiteralPath (Join-Path $root 'src/protocol/java') -Recurse -File -Filter '*.java' |
-    Select-Object -ExpandProperty FullName)
 $list = Join-Path $work 'sources.txt'
 Write-SourceList $list $sources
 $javac = Join-Path $Java17Home 'bin/javac.exe'
 $java = Join-Path $Java17Home 'bin/java.exe'
 $javacOptions = @("-J-Djava.io.tmpdir=$temp", '-J-Duser.language=en', '-encoding', 'UTF-8')
-& $javac @javacOptions --release 8 -cp $protocol -d $protocol "@$protocolList"
-if ($LASTEXITCODE -ne 0) { throw "GPU 夹具 Java 8 协议编译退出码 $LASTEXITCODE" }
-& $javac @javacOptions -d $classes -cp ((@($protocol) + $dependencies) -join ';') "@$list"
+& $javac @javacOptions -proc:none -d $classes -cp ($dependencies -join ';') "@$list"
 if ($LASTEXITCODE -ne 0) { throw "GPU 夹具 javac 退出码 $LASTEXITCODE" }
-& $java "-Djava.io.tmpdir=$temp" "-Dnexus.fixture.java=$java" -cp (@($protocol, $classes, $BridgeDirectory, $gson) -join ';') com.nobodiiiii.nexus.gpu.GpuBridgeFixture $LocalMaven $work
+$fixtureArgs = @("-Djava.io.tmpdir=$temp", "-Dnexus.fixture.java=$java")
+if ($Java21Home) {
+    $java21 = (Resolve-Path -LiteralPath (Join-Path $Java21Home 'bin/java.exe')).Path
+    $fixtureArgs += "-Dnexus.fixture.java21=$java21"
+}
+& $java @fixtureArgs -cp (@($classes, $production, $BridgeDirectory, $gson) -join ';') com.nobodiiiii.nexus.gpu.GpuBridgeFixture $LocalMaven $work
 if ($LASTEXITCODE -ne 0) { throw "双 JVM 实卡夹具退出码 $LASTEXITCODE" }

@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [string]$Java17Home = $env:NEXUS_JAVA17_HOME,
     [string]$Python = $env:NEXUS_BUILD_PYTHON,
@@ -63,13 +63,16 @@ $importDirectory = if ($useMsvc) { 'imports-msvc' } else { 'imports' }
 $imports = (New-Item -ItemType Directory -Force (Join-Path $output $importDirectory)).FullName
 $libraries = @{
     kernel32 = @('LoadLibraryExW', 'GetProcAddress', 'QueryPerformanceCounter', 'QueryPerformanceFrequency',
-        'GetCurrentProcess', 'GetCurrentProcessId', 'OpenProcess', 'GetProcessTimes', 'DuplicateHandle', 'CloseHandle',
-        'WaitForSingleObject', 'TryAcquireSRWLockExclusive', 'AcquireSRWLockExclusive', 'ReleaseSRWLockExclusive',
+        'GetCurrentProcess', 'GetCurrentProcessId', 'GetCurrentThreadId', 'OpenProcess', 'GetProcessTimes', 'DuplicateHandle', 'CloseHandle',
+        'WaitForSingleObject', 'WaitForMultipleObjects', 'CreateFileMappingW', 'MapViewOfFile', 'UnmapViewOfFile', 'CreateEventW', 'SetEvent',
+        'TryAcquireSRWLockExclusive', 'AcquireSRWLockExclusive', 'ReleaseSRWLockExclusive',
         'ExitProcess', 'GetStdHandle', 'WriteFile')
     msvcrt = @('memcpy', 'memset', 'memmove', 'memcmp')
+    advapi32 = @('OpenProcessToken', 'GetTokenInformation', 'EqualSid')
     opengl32 = @('wglGetCurrentDC')
     user32 = @('WindowFromDC', 'GetWindowThreadProcessId', 'GetWindowRect', 'GetForegroundWindow',
         'GetClientRect', 'ClientToScreen', 'IsZoomed',
+        'MonitorFromWindow', 'GetMonitorInfoW', 'GetWindowLongW', 'SetWindowLongW',
         'IsWindowVisible', 'IsIconic', 'ShowWindow', 'SetWindowPos', 'AllowSetForegroundWindow',
         'SetForegroundWindow', 'MapVirtualKeyW', 'GetKeyState')
 }

@@ -24,6 +24,32 @@
       }
     },
     {
+      "id": "epoch_nexus:grass_to_short_grass",
+      "safety": "equivalent",
+      "targetVersions": [
+        "1.21.1"
+      ],
+      "blocks": [
+        "minecraft:grass"
+      ],
+      "toBlock": "minecraft:short_grass"
+    },
+    {
+      "id": "epoch_nexus:short_grass_to_grass",
+      "safety": "equivalent",
+      "targetVersions": [
+        "1.7.10",
+        "1.12.2",
+        "1.16.5",
+        "1.18.2",
+        "1.20.1"
+      ],
+      "blocks": [
+        "minecraft:short_grass"
+      ],
+      "toBlock": "minecraft:grass"
+    },
+    {
       "id": "epoch_nexus:dirt_path_to_grass_path",
       "safety": "equivalent",
       "targetVersions": [
@@ -39,7 +65,8 @@
       "safety": "equivalent",
       "targetVersions": [
         "1.18.2",
-        "1.20.1"
+        "1.20.1",
+        "1.21.1"
       ],
       "blocks": [
         "minecraft:grass_path"
@@ -66,11 +93,25 @@
       }
     },
     {
+      "id": "epoch_nexus:empty_cauldron_before_split",
+      "safety": "equivalent",
+      "targetVersions": [
+        "1.16.5"
+      ],
+      "blocks": [
+        "minecraft:cauldron"
+      ],
+      "add": {
+        "level": "0"
+      }
+    },
+    {
       "id": "epoch_nexus:empty_cauldron_after_split",
       "safety": "equivalent",
       "targetVersions": [
         "1.18.2",
-        "1.20.1"
+        "1.20.1",
+        "1.21.1"
       ],
       "blocks": [
         "minecraft:cauldron"
@@ -87,7 +128,8 @@
       "safety": "equivalent",
       "targetVersions": [
         "1.18.2",
-        "1.20.1"
+        "1.20.1",
+        "1.21.1"
       ],
       "blocks": [
         "minecraft:cauldron"
@@ -116,7 +158,8 @@
       "safety": "equivalent",
       "targetVersions": [
         "1.18.2",
-        "1.20.1"
+        "1.20.1",
+        "1.21.1"
       ],
       "blocks": [
         "minecraft:cauldron"
@@ -145,7 +188,8 @@
       "safety": "equivalent",
       "targetVersions": [
         "1.18.2",
-        "1.20.1"
+        "1.20.1",
+        "1.21.1"
       ],
       "blocks": [
         "minecraft:cauldron"

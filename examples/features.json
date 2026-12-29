@@ -1,0 +1,144 @@
+{
+  "enabled": true,
+  "session": {
+    "enabled": true,
+    "waitForZones": false,
+    "inventoryConnect": true,
+    "reconnect": true
+  },
+  "zones": {
+    "enabled": true,
+    "area": true,
+    "column": true,
+    "workAir": true,
+    "workMaterials": true
+  },
+  "migration": {
+    "enabled": true,
+    "customRules": true,
+    "biomes": true
+  },
+  "handoff": {
+    "enabled": true,
+    "autoSwitch": true,
+    "manualSwitch": true,
+    "prewarm": true
+  },
+  "entity": {
+    "enabled": true,
+    "query": true,
+    "collision": true,
+    "push": true,
+    "damage": true,
+    "attack": true,
+    "rightClick": true
+  },
+  "block": {
+    "enabled": true,
+    "mine": true,
+    "rightClick": true,
+    "heldUse": true
+  },
+  "item": {
+    "enabled": true,
+    "resume": true,
+    "placement": true,
+    "autoConnect": true
+  },
+  "drops": {
+    "enabled": true,
+    "transfer": true,
+    "pickup": true
+  },
+  "ui": {
+    "enabled": true,
+    "container": true,
+    "useScreen": true,
+    "legacyInventory": true
+  },
+  "ports": {
+    "enabled": true,
+    "item": true,
+    "fluid": true,
+    "energy": true
+  },
+  "environment": {
+    "enabled": true,
+    "time": true,
+    "weather": true,
+    "difficulty": true,
+    "defaultMode": true,
+    "rules": true
+  },
+  "space": {
+    "enabled": true,
+    "zones": true,
+    "transfer": true,
+    "placement": true,
+    "interaction": true,
+    "contact": true,
+    "terrainCollision": true,
+    "models": true
+  },
+  "render": {
+    "enabled": true,
+    "sync": "strict",
+    "border": "auto",
+    "outline": true,
+    "entities": true,
+    "blockEntities": true,
+    "particles": true
+  },
+  "appearance": {
+    "enabled": true,
+    "icons": true,
+    "names": true,
+    "models": true
+  },
+  "feedback": {
+    "enabled": true,
+    "sound": true,
+    "levelEvent": true,
+    "cracks": true,
+    "useHud": true
+  },
+  "audio": {
+    "enabled": true,
+    "listener": true,
+    "deduplicate": true
+  },
+  "window": {
+    "enabled": true,
+    "borderless": true,
+    "follow": true,
+    "viewOptions": true,
+    "heldKeys": true
+  },
+  "management": {
+    "enabled": true,
+    "panel": true,
+    "hotkey": true,
+    "commands": true,
+    "areaTuner": true,
+    "chunkTuner": true
+  },
+  "diagnostics": {
+    "details": true,
+    "fullscreenProbe": false,
+    "debugChat": true
+  },
+  "world": {
+    "enabled": true,
+    "state": true,
+    "fluid": true,
+    "shape": true,
+    "hardness": true,
+    "signal": true,
+    "analog": true,
+    "light": true,
+    "write": true,
+    "destroy": true,
+    "collision": true,
+    "raycast": true
+  }
+}

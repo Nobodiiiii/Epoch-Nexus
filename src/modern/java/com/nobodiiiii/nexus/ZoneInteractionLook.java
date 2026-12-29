@@ -27,6 +27,16 @@ record ZoneInteractionLook(float yaw, float pitch) {
         return new ZoneInteractionLook(data.get("yaw").getAsFloat(), data.get("pitch").getAsFloat());
     }
 
+    record Observer(Vec3 position,ZoneInteractionLook look,float head) {
+        static Observer capture(ServerPlayer player) {
+            return new Observer(player.position(),ZoneInteractionLook.capture(player),player.getYHeadRot());
+        }
+        void restore(ServerPlayer player) {
+            player.absMoveTo(position.x,position.y,position.z,look.yaw,look.pitch);
+            player.setYHeadRot(head);
+        }
+    }
+
     void placeRemote(ServerPlayer player, Vec3 origin) {
         player.connection.teleport(origin.x, origin.y, origin.z, yaw, pitch);
         syncPlacementView(player);

@@ -13,7 +13,6 @@ public final class EndermitePayload {
     private static final String PERSISTENCE="PersistenceRequired";
     private static final String PLAYER_SPAWNED="PlayerSpawned";
     private static final List<String> LEGACY=Arrays.asList("1.12.2","1.16.5");
-    private static final List<String> MODERN=Arrays.asList("1.18.2","1.20.1");
 
     private EndermitePayload() {}
 
@@ -57,7 +56,7 @@ public final class EndermitePayload {
         if (tag.has("Passengers")) for (String passenger:SnbtFields.list(tag.raw("Passengers"))) pending.add(SnbtFields.parse(passenger));
     }
 
-    private static boolean supported(String version) { return LEGACY.contains(version) || MODERN.contains(version); }
+    private static boolean supported(String version) { return LEGACY.contains(version) || GameVersion.supports(version, GameVersion.Feature.ENDERMITE); }
 
     private static int lifetime(SnbtFields tag) throws IOException {
         if (!tag.has(LIFETIME)) return 0;

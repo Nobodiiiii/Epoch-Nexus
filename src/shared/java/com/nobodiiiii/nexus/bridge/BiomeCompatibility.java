@@ -24,13 +24,18 @@ public final class BiomeCompatibility {
         {"wooded_hills","forest_hills"}, {"flower_forest","mutated_forest"},
         {"sunflower_plains","mutated_plains"}, {"ice_spikes","mutated_ice_flats"}
     };
-    public static String resolve(String id, Set<String> available) {
-        if(available.contains(id)) return id;
+    public static Optional<String> match(String id, Set<String> available) {
+        if(available.contains(id)) return Optional.of(id);
         if(id.startsWith("minecraft:")) {
             String shortName=id.substring(10);
             for(String[] aliases:ALIASES) if(Arrays.asList(aliases).contains(shortName))
-                for(String alias:aliases) if(available.contains("minecraft:"+alias)) return "minecraft:"+alias;
+                for(String alias:aliases) if(available.contains("minecraft:"+alias)) return Optional.of("minecraft:"+alias);
         }
+        return Optional.empty();
+    }
+    public static String resolve(String id, Set<String> available) {
+        Optional<String> match = match(id, available);
+        if (match.isPresent()) return match.get();
         if(!available.contains("minecraft:plains")) throw new IllegalStateException("No plains biome fallback in target registry");
         return "minecraft:plains";
     }

@@ -63,6 +63,7 @@ final class EndDragonFightFixtureLevel extends ServerLevel {
     Runnable afterAcceptedSpawn;
     Runnable afterPlayerMove;
     Map<BlockPos, BlockState> projectileBlocks;
+    com.nobodiiiii.nexus.box.BlockBoxWorldStore.Session boxSession;
     BiPredicate<Integer, Integer> projectileChunkLoaded;
     PearlChunks pearlChunks;
     MinecraftServer pearlFixtureServer;
@@ -72,6 +73,7 @@ final class EndDragonFightFixtureLevel extends ServerLevel {
     BlockPos boundaryWrite;
     WorldBorder placementBorder;
     BlockPos protectedBlock;
+    java.util.function.BiPredicate<BlockPos,BlockState> placementGate;
     Map<BlockPos, Integer> miningCracks;
     int scheduledBoundaryDelay;
 
@@ -146,6 +148,8 @@ final class EndDragonFightFixtureLevel extends ServerLevel {
         boolean riding;
         private PearlChunks() throws java.io.IOException { super(null,null,null,null,null,null,0,0,false,null,null,null); }
         @Override public LevelChunk getChunkNow(int x, int z) { return chunks.get(ChunkPos.asLong(x,z)); }
+        @Override public <T> void addRegionTicket(net.minecraft.server.level.TicketType<T> type, ChunkPos pos, int distance, T key) { }
+        @Override public <T> void removeRegionTicket(net.minecraft.server.level.TicketType<T> type, ChunkPos pos, int distance, T key) { }
         @Override public void broadcast(Entity entity, net.minecraft.network.protocol.Packet<?> packet) {
             if (!riding) super.broadcast(entity, packet);
         }
@@ -218,11 +222,22 @@ final class EndDragonFightFixtureLevel extends ServerLevel {
         if (event==GameEvent.PROJECTILE_LAND) projectileLandings++;
     }
     @Override public BlockState getBlockState(BlockPos pos) {
+        // This fixture overrides Level and therefore bypasses its coremod entry.
+        if (boxSession != null) {
+            var virtual = boxSession.proxySync().view(pos);
+            if (virtual != null) return virtual;
+        }
         BlockState projectile = projectileBlocks.get(pos);
         if (projectile != null) return projectile;
         boolean column=podium!=null && pos.getX()==podium.getX() && pos.getZ()==podium.getZ()
                 && pos.getY()>=podium.getY() && pos.getY()<podium.getY()+4;
         return (column?Blocks.BEDROCK:Blocks.AIR).defaultBlockState();
+    }
+    @Override public void removeBlockEntity(BlockPos pos) {
+        if (boundaryContainer != null && boundaryContainer.getBlockPos().equals(pos)) {
+            boundaryContainer.setRemoved();
+            boundaryContainer = null;
+        } else super.removeBlockEntity(pos);
     }
     @Override public net.minecraft.world.level.block.entity.BlockEntity getBlockEntity(BlockPos pos) {
         if (boundaryContainer != null && boundaryContainer.getBlockPos().equals(pos)) return boundaryContainer;
@@ -254,7 +269,27 @@ final class EndDragonFightFixtureLevel extends ServerLevel {
         if (boundaryTicks == null) { super.neighborChanged(target, block, origin); return; }
         getBlockState(target).neighborChanged(this, target, block, origin, false);
     }
+    @Override public void sendBlockUpdated(BlockPos pos, BlockState oldState, BlockState newState, int flags) {
+        if (placementGate == null) super.sendBlockUpdated(pos, oldState, newState, flags);
+    }
+    @Override public void markAndNotifyBlock(BlockPos pos, net.minecraft.world.level.chunk.LevelChunk chunk,
+                                              BlockState oldState, BlockState newState, int flags, int depth) {
+        if (placementGate == null) super.markAndNotifyBlock(pos, chunk, oldState, newState, flags, depth);
+    }
+    @Override public void updateNeighborsAt(BlockPos pos, Block block) {
+        if (placementGate == null) super.updateNeighborsAt(pos, block);
+    }
+    @Override public LevelChunk getChunkAt(BlockPos pos) {
+        return placementGate == null ? super.getChunkAt(pos) : pearlChunks.getChunkNow(pos.getX() >> 4, pos.getZ() >> 4);
+    }
     @Override public boolean setBlock(BlockPos pos,BlockState state,int flags) {
+        if (placementGate != null && captureBlockSnapshots && !restoringBlockSnapshots) {
+            capturedBlockSnapshots.add(net.minecraftforge.common.util.BlockSnapshot.create(dimension(), this, pos, flags));
+            if (!placementGate.test(pos,state)) {
+                capturedBlockSnapshots.remove(capturedBlockSnapshots.size() - 1);
+                return false;
+            }
+        }
         blockWrites++;
         if (boundaryTicks != null) {
             boundaryWrite = pos.immutable();

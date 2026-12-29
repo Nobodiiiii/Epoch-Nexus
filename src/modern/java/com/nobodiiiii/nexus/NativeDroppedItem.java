@@ -31,10 +31,10 @@ final class NativeDroppedItem {
             if ((expected.contains(key) && !expected.hasUUID(key)) || !Objects.equals(expected.get(key), saved.get(key)))
                 throw new IOException("Native dropped stack changed " + key);
         }
-        CompoundTag stack = item.getItem().save(new CompoundTag());
+        CompoundTag stack = ModernPlatform.save(item.getItem());
         CompoundTag pending = expected.getCompound("Item");
         if (!expected.contains("Item", Tag.TAG_COMPOUND) || item.getItem().isEmpty()
-                || !pending.contains("Count", Tag.TAG_BYTE) || pending.getByte("Count") != item.getItem().getCount()
+                || ModernPlatform.count(pending) != item.getItem().getCount()
                 || !pending.getString("id").equals(stack.getString("id"))
                 || !Nexus.preservesNbt(pending, stack) || !stack.equals(saved.get("Item")))
             throw new IOException("Native dropped entity changed its exact stack");

@@ -1,5 +1,6 @@
 package com.nobodiiiii.nexus.bridge;
 
+import com.nobodiiiii.nexus.Features;
 import java.util.*;
 
 /** Bounded phase timings; percentiles are histogram upper bounds, not sampled guesses. */
@@ -7,7 +8,14 @@ public final class TerrainMetrics {
     private static final Map<String,long[]> PHASES=new LinkedHashMap<String,long[]>();
     private static final long[] LIMITS={1,2,3,5,10,20,50,100,250,500,1000,5000,Long.MAX_VALUE};
     private TerrainMetrics(){}
-    public static synchronized void record(String phase,long nanos){
+    public static long start(){ return Features.DETAILS ? System.nanoTime() : 0; }
+    public static void finish(String phase,long start){
+        if (Features.DETAILS) accumulate(phase,System.nanoTime()-start);
+    }
+    public static void record(String phase,long nanos){
+        if (Features.DETAILS) accumulate(phase,nanos);
+    }
+    private static synchronized void accumulate(String phase,long nanos){
         long[] values=PHASES.get(phase);if(values==null){values=new long[3+LIMITS.length];PHASES.put(phase,values);}
         values[0]++;values[1]+=nanos;values[2]=Math.max(values[2],nanos);
         double ms=nanos/1e6;for(int n=0;n<LIMITS.length;n++)if(ms<=LIMITS[n]){values[3+n]++;break;}

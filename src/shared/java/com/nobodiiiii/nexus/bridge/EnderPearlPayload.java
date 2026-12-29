@@ -22,7 +22,7 @@ public final class EnderPearlPayload {
     private static final String V112="1.12.2";
     private static final String V1710="1.7.10";
     private static final String V112_THROWER="@pearl_112_thrower";
-    private static final List<String> VERSIONS=Arrays.asList("1.7.10",V112,"1.16.5","1.18.2","1.20.1");
+    private static final List<String> VERSIONS = GameVersion.CODECS;
     private static final List<String> PORTAL_STATE=Arrays.asList("PearlPortal","PearlPortalCounter","PearlPortalDirection",
             "PearlPortalLatched","PearlPortalEntrance");
 

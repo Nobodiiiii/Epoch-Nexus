@@ -1,0 +1,5 @@
+[
+  { "game": "1.7.10", "module": "forge1710", "profiles": ["1.7.10-Forge"], "java": 8 },
+  { "game": "1.16.5", "module": "forge1165", "profiles": ["1.16.5-Forge"], "java": 8 },
+  { "game": "1.18.2", "module": "forge118", "profiles": ["1.18.2-Forge"], "java": 17 }
+]

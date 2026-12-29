@@ -213,7 +213,7 @@ public final class ActorArrowAnchor {
     }
 
     static boolean modern(String version) {
-        return "1.16.5".equals(version) || "1.18.2".equals(version) || "1.20.1".equals(version);
+        return GameVersion.supports(version, GameVersion.Feature.ARROW_ANCHORS);
     }
 
     static boolean sameState(String first,String second) throws IOException {

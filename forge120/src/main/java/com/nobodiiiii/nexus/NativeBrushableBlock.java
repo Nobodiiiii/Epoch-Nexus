@@ -103,7 +103,7 @@ public final class NativeBrushableBlock {
                 CompoundTag nativeItem=ItemTransfer.decode(item,destination);
                 ItemStack stack=ItemStack.of(nativeItem);
                 if (stack.isEmpty() || ItemTransfer.ID.equals(nativeItem.getString("id"))
-                        || !NativeStates.itemEnabled(stack,destination.level()))
+                        || !ForgeWorldAdapter.itemEnabled(stack,destination.level()))
                     throw new IOException("Archaeology result cannot remain a native item");
                 projected.put(ITEM,nativeItem);
             }

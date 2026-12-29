@@ -1,0 +1,134 @@
+plugins {
+    id 'net.neoforged.moddev' version '2.0.141'
+}
+
+ext.gameVersion = '1.21.1'
+ext.javaMajor = 21
+neoForge {
+    version = '21.1.234'
+    mods { epoch_nexus { sourceSet sourceSets.main } }
+}
+
+apply from: '../gradle/packaging.gradle'
+apply from: '../gradle/zone-hooks.gradle'
+java.toolchain.languageVersion = JavaLanguageVersion.of(21)
+sourceSets.main.resources.srcDirs '../src/shared/resources', '../src/modern/resources'
+sourceSets.main.java.srcDirs '../src/modern/java'
+// Bind common sources to the loader packages and native section types.
+// API calls that differ by version live in ForgeBindings and SectionAccess.
+def loaderSources = tasks.register('prepareLoaderSources', Sync) {
+    from '../src/modern/loader/java', '../src/modern/120plus/java'
+    into layout.buildDirectory.dir('generated/loader/java')
+    filteringCharset = 'UTF-8'
+    filter { line -> line.replace('net.minecraftforge.eventbus.api.', 'net.neoforged.bus.api.')
+        .replace('net.minecraftforge.api.distmarker.', 'net.neoforged.api.distmarker.')
+        .replace('net.minecraftforge.fml.common.Mod;', 'net.neoforged.fml.common.EventBusSubscriber;')
+        .replace('@Mod.EventBusSubscriber(', '@EventBusSubscriber(')
+        .replace('net.minecraftforge.', 'net.neoforged.neoforge.')
+        .replace('net.minecraft.world.level.chunk.ChunkStatus', 'net.minecraft.world.level.chunk.status.ChunkStatus')
+        .replace('ChunkRenderDispatcher.RenderChunk', 'SectionRenderDispatcher.RenderSection')
+        .replace('ChunkRenderDispatcher.CompiledChunk', 'SectionRenderDispatcher.CompiledSection')
+        .replace('ChunkRenderDispatcher', 'SectionRenderDispatcher') }
+}
+sourceSets.main.java.srcDir loaderSources
+
+// Enforce compile-time acyclic layering:
+// protocol -> logicCore (shared) -> logicSession (session) -> renderCore (render) -> graphicsCore (graphics) -> main
+sourceSets {
+    protocol { java.setSrcDirs(['../src/protocol/java']) }
+    logicCore { java.setSrcDirs(['../src/shared/java', '../src/jdk17/java']) }
+    logicSession { java.setSrcDirs(['../src/session/java']) }
+    renderCore { java.setSrcDirs(['../src/render/java']) }
+    graphicsCore { java.setSrcDirs(['../src/graphics/java']) }
+}
+def baseClasspath = sourceSets.main.compileClasspath
+def gsonOnly = files({ baseClasspath.files.findAll { it.name.startsWith('gson-') } })
+def graphicsDeps = files({ baseClasspath.files.findAll { it.name.startsWith('gson-') || it.name.startsWith('lwjgl-') } })
+sourceSets.logicCore.compileClasspath = sourceSets.protocol.output + gsonOnly
+sourceSets.logicSession.compileClasspath = sourceSets.protocol.output + sourceSets.logicCore.output + gsonOnly
+sourceSets.renderCore.compileClasspath = sourceSets.protocol.output + sourceSets.logicCore.output + sourceSets.logicSession.output + gsonOnly
+sourceSets.graphicsCore.compileClasspath = sourceSets.protocol.output + sourceSets.logicCore.output + sourceSets.logicSession.output + sourceSets.renderCore.output + graphicsDeps
+
+def layeredOutputs = sourceSets.protocol.output + sourceSets.logicCore.output + sourceSets.logicSession.output +
+    sourceSets.renderCore.output + sourceSets.graphicsCore.output
+sourceSets.main.compileClasspath += layeredOutputs
+sourceSets.main.runtimeClasspath += layeredOutputs
+tasks.named('compileProtocolJava', JavaCompile).configure {
+    classpath = files()
+    options.release.set(8)
+}
+tasks.named('jar', Jar).configure { from layeredOutputs }
+
+sourceSets {
+    audit {
+        java.srcDirs 'src/audit/java'
+        compileClasspath += sourceSets.main.output + sourceSets.main.compileClasspath
+        runtimeClasspath += sourceSets.main.output + sourceSets.main.runtimeClasspath
+    }
+}
+
+tasks.named('processResources') {
+    exclude 'data/epoch_nexus/loot_tables/**'
+    filesMatching('data/epoch_nexus/recipes/*.json') {
+        path = path.replace('/recipes/', '/recipe/')
+        filter { line -> line.replace('"result":{"item":', '"result":{"id":') }
+    }
+    includeEmptyDirs = false
+}
+tasks.named('compileAuditJava', JavaCompile) {
+    source file('../src/audit/modern/java/com/nobodiiiii/nexus/box/BlockBoxMailboxTest.java')
+    source file('../src/audit/modern/java/com/nobodiiiii/nexus/BlockBoxCoordinatorTest.java')
+    source file('../src/audit/modern/java/com/nobodiiiii/nexus/NativeItemViews.java')
+    source fileTree('../src/audit/session/java') { include '**/*.java' }
+    source fileTree('../src/audit/modern/java') {
+        include '**/HopperViewAudit.java', '**/ZoneOpaquePassTest.java', '**/ZoneTranslucentPassTest.java', '**/ZoneTransportCompositeTest.java', '**/ZonePairedSceneTest.java', '**/ZonePairLinkTest.java', '**/ZoneLightCacheTest.java'
+    }
+    source fileTree('../src/audit/terrain/java') { include '**/TerrainSample.java', '**/NativePortFixture.java', '**/NativeActorFixture.java', '**/NativeTerrainFixture.java', '**/NativeItemFixture.java' }
+    source file('../src/test/java/com/nobodiiiii/nexus/bridge/TestFiles.java')
+}
+def checks = ['NeoHooksAudit', 'BlockBoxProxyBridgeTest', 'BlockBoxCoordinatorTest', 'ZoneLightCacheTest', 'ZoneOpaquePassTest']
+checks.each { check ->
+    tasks.register(check.uncapitalize(), JavaExec) {
+        dependsOn 'auditClasses'
+        classpath = sourceSets.audit.runtimeClasspath
+        if (check == 'ZoneOpaquePassTest' && project.hasProperty('nexusStress'))
+            systemProperty 'nexus.bench.ownership', 'true'
+        mainClass = "${project.group}.nexus.${check}"
+        javaLauncher = javaToolchains.launcherFor { languageVersion = JavaLanguageVersion.of(21) }
+        workingDir = layout.buildDirectory
+        enableAssertions = true
+        if (check == 'NeoHooksAudit') {
+            args layout.buildDirectory.file('generated/nexusHooks/coremods/nexus_zones.js').get().asFile.absolutePath
+            if (project.hasProperty('nexusNeoRuntime')) {
+                project.property('nexusNeoRuntime').split(java.io.File.pathSeparator).each { archive ->
+                    args project.file(archive).absolutePath
+                }
+            }
+        }
+    }
+}
+tasks.register('nexusAudit') { dependsOn checks.collect { it.uncapitalize() } }
+
+// Optional offscreen API verification. Neither jar is part of the mod's
+// compile classpath or release, and no game instance is launched.
+if (project.hasProperty('nexusSable')) {
+    tasks.named('nexusAudit') { dependsOn 'sableApiAudit' }
+    def sable = project.file(project.property('nexusSable'))
+    def companion = tasks.register('extractSableCompanion', Sync) {
+        from(zipTree(sable)) { include 'META-INF/jarjar/sable-companion-*.jar' }
+        into layout.buildDirectory.dir('sableAudit')
+    }
+    tasks.register('sableApiAudit', JavaExec) {
+        dependsOn 'auditClasses', companion
+        classpath = sourceSets.audit.runtimeClasspath + files(sable) +
+            fileTree(layout.buildDirectory.dir('sableAudit')) { include '**/*.jar' }
+        mainClass = "${project.group}.nexus.NeoPlotAudit"
+        javaLauncher = javaToolchains.launcherFor { languageVersion = JavaLanguageVersion.of(21) }
+        workingDir = layout.buildDirectory
+        enableAssertions = true
+    }
+}
+tasks.register('nexusQuick') {
+    dependsOn 'neoHooksAudit'
+    if (project.hasProperty('nexusSable')) dependsOn 'sableApiAudit'
+}

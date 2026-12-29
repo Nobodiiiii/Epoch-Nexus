@@ -31,7 +31,7 @@ public final class SignPayloads {
     }
     /** Null means not losslessly representable. Native payload preservation remains the final check. */
     static SnbtFields project(SnbtFields input,String target)throws IOException {
-        SnbtFields n=input.copy();boolean modern=target.equals("1.20.1");
+        SnbtFields n=input.copy();boolean modern=GameVersion.supports(target, GameVersion.Feature.TWO_SIDED_SIGNS);
         if(n.has("front_text")&&!modern&&!target.equals("canonical")) {
             SnbtFields front=n.compound("front_text"),back=n.compound("back_text");
             Set<String> sideKeys=new HashSet<String>(Arrays.asList("messages","filtered_messages","color","has_glowing_text"));

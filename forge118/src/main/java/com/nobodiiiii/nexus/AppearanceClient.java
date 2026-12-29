@@ -124,6 +124,9 @@ public final class AppearanceClient {
         }
     }
     private static final ResourceLocation FALLBACK = new ResourceLocation(ModIdentity.ID, "textures/block/unknown_block.png");
+    public static void itemModels(net.minecraftforge.client.event.ModelBakeEvent event) {
+        StoredItemModel.install(event.getModelRegistry());
+    }
     @SubscribeEvent public static void renderers(EntityRenderersEvent.RegisterRenderers event) {
         event.registerBlockEntityRenderer(Nexus.UNKNOWN_ENTITY.get(), context -> new Blocks());
     }
@@ -133,6 +136,7 @@ public final class AppearanceClient {
         });
     }
     private static void reset() {
+        if (Features.ITEM_APPEARANCE) ModernItemIcons.reload();
         clearWorldRender();
         exported.clear();
         Appearance.reload();
@@ -263,13 +267,17 @@ public final class AppearanceClient {
         }
     }
 
+    private static final class AlphaBuffer {
+        static final BufferBuilder INSTANCE=new BufferBuilder(256);
+    }
+
     static void flushAlpha(PoseStack pose) {
         if(ALPHA.isEmpty()) return;
-        BufferBuilder out=new BufferBuilder(256);
+        BufferBuilder out=AlphaBuffer.INSTANCE;
         RenderType[] active=new RenderType[1];
         ALPHA.draw(type->{ active[0]=type; out.begin(type.mode(),type.format()); },
                 (type,face)->vertex(out,pose.last().pose(),face.vertices,face.color,face.alpha,face.light),
-                ()->{ RenderType type=active[0]; type.end(out,0,0,0); });
+                ()->endTwitchBuffer(active[0],out));
     }
 
     private static void vertex(VertexConsumer out,com.mojang.math.Matrix4f pose,float[] points,int color,int alpha,int light) {

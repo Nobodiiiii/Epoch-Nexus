@@ -15,6 +15,29 @@ public final class ScoreboardWorldDataTest {
         nativeCriterionAlias();
         currentModernCaptionWithUnsupportedFallback();
         unrepresentableNames();
+        scoreFormats();
+    }
+
+    private static void scoreFormats() throws Exception {
+        String authored = nativeExample().replace("RenderType:'hearts'", "RenderType:'hearts',display_auto_update:1b,format:{type:'minecraft:blank'}")
+                .replace("Score:8,", "Score:8,format:{type:'minecraft:blank'},display:" + SnbtFields.quote(ROSE) + ",");
+        String source = ScoreboardWorldData.capture(authored, "1.21.1", null);
+        for (String version : GameVersion.targets("1.21.1")) {
+            var projection = ScoreboardWorldData.project(source, version, "dummy"::equals);
+            check(!projection.body.contains("format") && !projection.body.contains("display_auto_update"), "Leaked 1.21 score fields");
+            var board = SnbtFields.parse(projection.body);
+            var returned = SnbtFields.parse(ScoreboardWorldData.capture(board.toString(), version, projection.witness));
+            var ana = row(returned, "PlayerScores", "Ana");
+            var jumps = row(returned, "Objectives", "jumps");
+            check(jumps.integer("display_auto_update", 0) == 1 && jumps.has("format") && ana.has("format")
+                    && ROSE.equals(ana.get("display")), "Lost score format via " + version);
+            var edited = row(board, "PlayerScores", "Ana");
+            edited.number("Score", 9);
+            board.raw("PlayerScores", list(edited));
+            var latest = SnbtFields.parse(ScoreboardWorldData.capture(board.toString(), version, projection.witness));
+            var score = row(latest, "PlayerScores", "Ana");
+            check(score.integer("Score", 0) == 9 && !score.has("format") && !score.has("display"), "Reused a stale score witness");
+        }
     }
 
     private static void legacyEditsAndResiduals() throws Exception {

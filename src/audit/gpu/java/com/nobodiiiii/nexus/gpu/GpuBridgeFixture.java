@@ -33,6 +33,7 @@ import java.util.Base64;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 
@@ -44,7 +45,7 @@ import static org.lwjgl.opengl.GL32C.*;
 public final class GpuBridgeFixture {
     private static final long TIMEOUT = 15;
     private static final int FRAMES = 324;
-    private static final int[] FORMATS = {RGBA8, R32F, RGBA8};
+    private static final int[] FORMATS = {RGBA8, R32F, RGBA8, RGBA8};
     private static final int WIDTH = 19, HEIGHT = 11;
     private static final String END_OF_PIPE = "<end-of-pipe>";
 
@@ -53,8 +54,9 @@ public final class GpuBridgeFixture {
         else {
             Path libraries = Path.of(args[0]);
             Path run = Files.createTempDirectory(Path.of(args[1]), "fixture-");
-            verify(libraries, run, "3.2.2", "3.3.1");
-            verify(libraries, run, "3.3.1", "3.2.2");
+            require(System.getProperty("nexus.fixture.java21") != null, "Java 21 required for the 1.21.1 renderer");
+            verify(libraries, run, "3.3.1", "3.3.3");
+            verify(libraries, run, "3.3.3", "3.3.1");
         }
     }
 
@@ -143,6 +145,18 @@ public final class GpuBridgeFixture {
     }
 
     private static void productionPipeline(Peer special, Peer main, int common) throws Exception {
+        expect(main, OK, "PIPE_SYNC_OPEN");
+        String syncOffer = main.ask("PIPE_SYNC_EXPORT", special.pid, special.created)[0];
+        expect(special, OK, "PIPE_SYNC_IMPORT", syncOffer);
+        expect(main, OK, "PIPE_SYNC_WRITE", 0, 12345);
+        expect(special, OK, "PIPE_SYNC_WAIT_READ", 0, 12345);
+        expect(special, OK, "PIPE_SYNC_WRITE", 1, 67890);
+        expect(main, OK, "PIPE_SYNC_WAIT_READ", 1, 67890);
+        expect(special, OK, "PIPE_SYNC_INFLIGHT_SET", 42, 7);
+        expect(main, OK, "PIPE_SYNC_INFLIGHT_CHECK", 42, 7);
+        expect(special, OK, "PIPE_SYNC_CLOSE");
+        expect(main, OK, "PIPE_SYNC_CLOSE");
+        System.out.println("  PASS cross-VM SHM + Win32 Event camera/scene wake and atomic in-flight tracking");
         expect(special, OK, "PIPE_START", 1, WIDTH, HEIGHT, 1);
         expect(main, OK, "PIPE_START", 0, WIDTH, HEIGHT, 1);
         int backend = pipeWait(special, main, () -> {
@@ -158,7 +172,8 @@ public final class GpuBridgeFixture {
             if (i == 1) pipeWait(special, main, () -> main.ask("PIPE_PIN", sample)[0].equals("0") ? 1 : 0);
         }
         expect(main, OK, "PIPE_PIN_CHECK", 1);
-        expect(main, OK, "PIPE_UNPIN");
+        // A compositor can hold its previous scene while a window handoff changes the
+        // viewport. Reopening the transport must not require a draw on the old viewport.
         expect(special, OK, "PIPE_RESIZE", WIDTH + 4, HEIGHT + 2, 2);
         expect(main, OK, "PIPE_RESIZE", WIDTH + 4, HEIGHT + 2, 2);
         expect(main, PENDING, "PIPE_READ", 12);
@@ -169,6 +184,31 @@ public final class GpuBridgeFixture {
         });
         expect(special, OK, "PIPE_WRITE", 13);
         pipeWait(special, main, () -> main.ask("PIPE_READ", 13)[0].equals("0") ? 1 : 0);
+        expect(main, OK, "PIPE_RETIRED", 1);
+        expect(main, OK, "PIPE_UNPIN");
+        System.out.println("  PASS resized transport delivered a new scene while old scene remained borrowed");
+        var prior = special.ask("PIPE_OFFERS")[0];
+        // Coalesce the intermediate viewport exactly as the latest-value control stream can.
+        expect(main, OK, "PIPE_RESIZE", WIDTH + 8, HEIGHT + 2, 3);
+        expectRetry(main,"PIPE_SIZE",WIDTH + 8);
+        expect(main, OK, "PIPE_RESIZE", WIDTH + 4, HEIGHT + 2, 2);
+        expectRetry(main,"PIPE_SIZE",WIDTH + 4);
+        pipeWait(special, main, () -> Integer.parseInt(special.ask("PIPE_BACKEND")[0]) == backend
+            && Integer.parseInt(main.ask("PIPE_BACKEND")[0]) == backend ? 1 : 0);
+        require(!prior.equals(special.ask("PIPE_OFFERS")[0]),"Reused a one-shot handle after a coalesced viewport change");
+        expect(special, OK, "PIPE_WRITE", 14);
+        pipeWait(special, main, () -> main.ask("PIPE_READ", 14)[0].equals("0") ? 1 : 0);
+        System.out.println("  PASS one-sided resize back to original viewport, fresh offers and no backend downgrade");
+        prior = special.ask("PIPE_OFFERS")[0];
+        expect(special, OK, "PIPE_STALL");
+        require(special.ask("PIPE_BACKEND")[0].equals("0"), "Worker deadline left old lanes active");
+        pipeWait(special, main, () -> Integer.parseInt(special.ask("PIPE_BACKEND")[0]) == backend
+            && Integer.parseInt(main.ask("PIPE_BACKEND")[0]) == backend ? 1 : 0);
+        require(!prior.equals(special.ask("PIPE_OFFERS")[0]), "Timed out worker reused a stale handle");
+        expect(main, PENDING, "PIPE_READ", 14);
+        expect(special, OK, "PIPE_WRITE", 15);
+        pipeWait(special, main, () -> main.ask("PIPE_READ", 15)[0].equals("0") ? 1 : 0);
+        System.out.println("  PASS stalled worker retired its lanes, renegotiated and delivered a fresh scene");
         expect(special, OK, "PIPE_CAPS", WGL);
         expect(main, OK, "PIPE_CAPS", WGL);
         pipeWait(special, main, () -> special.ask("PIPE_BACKEND")[0].equals("2") && main.ask("PIPE_BACKEND")[0].equals("2") ? 1 : 0);
@@ -185,6 +225,11 @@ public final class GpuBridgeFixture {
             expect(main, OK, "PIPE_CAPS", selected);
             for (int height : new int[]{2001, 2160, 11}) {
                 int width = height == 11 ? 19 : 3840;
+                // Cover normal scheduling, bounded worker fence waits and returning
+                // to asynchronous mode independently for both native backends.
+                int budget = height == 2160 ? 2 : 0;
+                expect(special, OK, "PIPE_SCENE_WAIT", budget);
+                expect(main, OK, "PIPE_SCENE_WAIT", budget);
                 expect(special, OK, "PIPE_RESIZE", width, height, generation);
                 expect(main, OK, "PIPE_RESIZE", width, height, generation);
                 pipeWait(special, main, () -> special.ask("PIPE_BACKEND")[0].equals(Integer.toString(selected))
@@ -297,7 +342,7 @@ public final class GpuBridgeFixture {
         String[] written = await(() -> writer.ask("STATS"), "0"), consumed = await(() -> reader.ask("STATS"), "0");
         require(Long.parseLong(written[1]) >= FRAMES && Long.parseLong(consumed[2]) >= FRAMES, "Insufficient real GPU completions");
         checkWglCopies(backend, written, consumed, FRAMES);
-        System.out.printf("  %s %d new slots, RGBA8/R32F/RGBA8 verified (%d ms)%n", name(backend), FRAMES,
+        System.out.printf("  %s %d new slots, all four SCENE planes verified (%d ms)%n", name(backend), FRAMES,
             (writer.qpc() - started) * 1000 / writer.frequency);
     }
 
@@ -349,6 +394,40 @@ public final class GpuBridgeFixture {
 
     private static String name(int backend) { return backend == EXT ? "EXT" : "WGL"; }
 
+    /** Match SDL's separate window and GL threads. Only query this fixture's hidden drawable. */
+    private static void verifyWindowOwner(long root, NativeGpuBridge.WindowInfo info) throws Exception {
+        var queue = new LinkedBlockingQueue<FutureTask<Void>>();
+        glfwMakeContextCurrent(0);
+        try {
+            require(NativeGpuBridge.windowInfo() == null, "No window without context or dispatch");
+            NativeGpuBridge.windowThread(action -> {
+                var task = new FutureTask<Void>(action, null);
+                queue.add(task);
+                try { task.get(TIMEOUT, TimeUnit.SECONDS); }
+                catch (Exception failed) { throw new AssertionError(failed); }
+            });
+            var render = new FutureTask<Boolean>(() -> {
+                glfwMakeContextCurrent(root);
+                try {
+                    return NativeGpuBridge.onWindowThread(() -> info.equals(NativeGpuBridge.windowInfo()));
+                } finally { glfwMakeContextCurrent(0); }
+            });
+            var worker = new Thread(render, "Fixture GL thread");
+            worker.setDaemon(true);
+            worker.start();
+            var request = queue.poll(TIMEOUT, TimeUnit.SECONDS);
+            require(request != null, "Missing window dispatch");
+            require(java.util.concurrent.CompletableFuture.supplyAsync(NativeGpuBridge::windowInfo)
+                .get(TIMEOUT, TimeUnit.SECONDS) == null, "The delegate must be the window owner");
+            request.run();
+            require(render.get(TIMEOUT, TimeUnit.SECONDS), "Owner must resolve the render drawable");
+            require(NativeGpuBridge.windowInfo() == null, "The delegate must expire on return");
+        } finally {
+            NativeGpuBridge.windowThread(null);
+            glfwMakeContextCurrent(root);
+        }
+    }
+
     private static void require(boolean condition, String detail) {
         if (!condition) throw new IllegalStateException(detail);
     }
@@ -375,7 +454,8 @@ public final class GpuBridgeFixture {
                     classpath.add(jar.toString());
                 }
             }
-            process = new ProcessBuilder(System.getProperty("nexus.fixture.java"), "-Djava.io.tmpdir=" + home,
+            String java = System.getProperty(version.equals("3.3.3") ? "nexus.fixture.java21" : "nexus.fixture.java");
+            process = new ProcessBuilder(java, "-Djava.io.tmpdir=" + home,
                 "-XX:ErrorFile=" + home.resolve("hs_err_pid%p.log"), "-XX:-CreateCoredumpOnCrash",
                 "-Dorg.lwjgl.system.SharedLibraryExtractPath=" + home.resolve("lwjgl"), "-cp", String.join(separator, classpath),
                 GpuBridgeFixture.class.getName(), "worker", home.toString())
@@ -445,7 +525,8 @@ public final class GpuBridgeFixture {
             try {
                 if (!killed && !crashed && process.isAlive()) {
                     expect(this, OK, "QUIT");
-                    require(process.waitFor(TIMEOUT, TimeUnit.SECONDS) && process.exitValue() == 0, "GPU worker did not cleanly close");
+                    require(process.waitFor(TIMEOUT, TimeUnit.SECONDS), "GPU worker exit timed out, PID " + pid);
+                    require(process.exitValue() == 0, "GPU worker PID " + pid + " exited with " + process.exitValue());
                 }
             } finally {
                 input.close();
@@ -472,7 +553,8 @@ public final class GpuBridgeFixture {
             require(info != null && info.pid() == NativeGpuBridge.identity().pid() && !info.visible() && !info.foreground()
                 && info.right() > info.left() && info.bottom() > info.top(), "A hidden drawable reports its Win32 client rectangle before GPU probe");
             require(!NativeGpuBridge.windowTransfer(info, NativeGpuBridge.WINDOW_RAISE), "Reject a same-process target");
-            var context = new OffscreenContext(root);
+            verifyWindowOwner(root, info);
+            var context = new OffscreenContext(new GlfwWorker(root));
             context.started().get(TIMEOUT, TimeUnit.SECONDS);
             var fixture = new Endpoint(context);
             glfwMakeContextCurrent(root);
@@ -519,6 +601,8 @@ public final class GpuBridgeFixture {
         private int pipeScreen;
 
         private ZoneGpuFrames.Image pinned;
+        private long fastSync;
+        private long[] fastSeq = new long[2];
 
         Endpoint(OffscreenContext context) {
             this.context = context;
@@ -527,6 +611,53 @@ public final class GpuBridgeFixture {
 
         String pipe(String[] args) throws Exception {
             return switch (args[0]) {
+                case "PIPE_SYNC_OPEN" -> {
+                    fastSync = NativeGpuBridge.syncOpen();
+                    fastSeq[0] = fastSeq[1] = 0;
+                    yield fastSync > 0 ? "0" : Long.toString(fastSync);
+                }
+                case "PIPE_SYNC_EXPORT" -> {
+                    var res = NativeGpuBridge.syncExport(fastSync, new Identity(num(args, 1), value(args, 2)));
+                    require(res.status() == OK && res.data() != null, "syncExport failed: " + res.status());
+                    yield Base64.getEncoder().encodeToString(res.data().encode());
+                }
+                case "PIPE_SYNC_IMPORT" -> {
+                    var offer = NativeGpuBridge.SyncOffer.decode(Base64.getDecoder().decode(args[1]));
+                    fastSync = NativeGpuBridge.syncImport(offer);
+                    fastSeq[0] = fastSeq[1] = 0;
+                    yield fastSync > 0 ? "0" : Long.toString(fastSync);
+                }
+                case "PIPE_SYNC_WRITE" -> {
+                    int ch = num(args, 1);
+                    int marker = num(args, 2);
+                    var buf = ByteBuffer.allocateDirect(16).order(ByteOrder.LITTLE_ENDIAN);
+                    buf.putInt(marker).putLong(marker * 31L);
+                    yield NativeGpuBridge.syncWrite(fastSync, ch, buf, 12) > 0 ? "0" : "-1";
+                }
+                case "PIPE_SYNC_WAIT_READ" -> {
+                    int ch = num(args, 1);
+                    int marker = num(args, 2);
+                    int mask = NativeGpuBridge.syncWait(fastSync, 50);
+                    require((mask & (1 << ch)) != 0, "Expected sync event mask for channel " + ch + ", got " + mask);
+                    var buf = ByteBuffer.allocateDirect(64).order(ByteOrder.LITTLE_ENDIAN);
+                    long seq = NativeGpuBridge.syncRead(fastSync, ch, fastSeq[ch], buf);
+                    require(seq > fastSeq[ch] && buf.getInt(0) == 12 && buf.getInt(4) == marker && buf.getLong(8) == marker * 31L,
+                        "Mismatched SHM sync payload");
+                    fastSeq[ch] = seq;
+                    yield "0";
+                }
+                case "PIPE_SYNC_INFLIGHT_SET" -> Integer.toString(NativeGpuBridge.syncWriteInFlight(fastSync, value(args, 1), value(args, 2)));
+                case "PIPE_SYNC_INFLIGHT_CHECK" -> {
+                    long[] pair = new long[2];
+                    require(NativeGpuBridge.syncReadInFlight(fastSync, pair) && pair[0] == value(args, 1) && pair[1] == value(args, 2),
+                        "Mismatched SHM in-flight state");
+                    yield "0";
+                }
+                case "PIPE_SYNC_CLOSE" -> {
+                    int st = NativeGpuBridge.syncClose(fastSync);
+                    fastSync = 0;
+                    yield Integer.toString(st);
+                }
                 case "PIPE_START" -> {
                     int side = num(args, 1);
                     pipeActive = side == 0;
@@ -546,24 +677,41 @@ public final class GpuBridgeFixture {
                     yield message == null ? "-" : Base64.getEncoder().encodeToString(message.toString().getBytes(StandardCharsets.UTF_8));
                 }
                 case "PIPE_CAPS" -> { pipeMask = num(args, 1); yield "0"; }
+                case "PIPE_SCENE_WAIT" -> { pipeline.sceneWaitBudget(num(args, 1) * 1_000_000L); yield "0"; }
+                case "PIPE_STALL" -> {
+                    context.submit(() -> { Thread.sleep(750); return null; }).get(TIMEOUT, TimeUnit.SECONDS);
+                    yield "0";
+                }
                 case "PIPE_ACCEPT" -> {
                     pipeline.accept(JsonParser.parseString(new String(Base64.getDecoder().decode(args[1]), StandardCharsets.UTF_8)).getAsJsonObject());
                     yield "0";
                 }
                 case "PIPE_BACKEND" -> join(pipeline.backend(pipeWidth, pipeHeight));
+                case "PIPE_SIZE" -> pipeline.message().get("width").getAsInt()==num(args,1) ? "0" : "1";
                 case "PIPE_WRITE" -> {
                     int marker = num(args, 1);
                     size(pipeWidth, pipeHeight);
                     var crop = sceneArea(marker);
                     int[] planes = {texture(GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE), texture(GL_R32F, GL_RED, GL_FLOAT),
-                        texture(GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE)};
-                    int[] buffers = {framebuffer(planes[0]), framebuffer(planes[1]), framebuffer(planes[2])};
+                        0, 0, 0, 0, texture(GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE)};
+                    for (int i = 2; i < 6; i++)
+                        planes[i] = texture(GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, width / 2, height / 2);
+                    int[] buffers = {framebuffer(planes[0]), framebuffer(planes[1]),
+                        layerBuffer(planes[2], planes[3]), layerBuffer(planes[4], planes[5]), framebuffer(planes[6])};
                     try {
                         writePixels(planes, marker);
                         require(pipeline.submit(Lane.DEPTH, pipeStamp(10000 + marker), crop, ColorSpace.UNSPECIFIED,
                             new int[]{buffers[1]}, width, height), "Stage early depth with a different sample");
-                        require(pipeline.submit(Lane.SCENE, pipeStamp(marker), crop, ColorSpace.LINEAR, buffers, width, height),
-                            "Stage all three scene planes together");
+                        if (marker == 1) {
+                            require(!pipeline.submit(Lane.SCENE, pipeStamp(marker), crop, ColorSpace.LINEAR,
+                                java.util.Arrays.copyOf(buffers, 4), width, height), "Reject incomplete SCENE descriptor");
+                            int[] missingList = buffers.clone();
+                            missingList[4] = 0;
+                            require(!pipeline.submit(Lane.SCENE, pipeStamp(marker), crop, ColorSpace.LINEAR_FRAGMENTS,
+                                missingList, width, height), "A sparse scene cannot publish without its list");
+                        }
+                        require(pipeline.submit(Lane.SCENE, pipeStamp(marker), crop, ColorSpace.LINEAR_FRAGMENTS, buffers, width, height),
+                            "Stage all four scene planes together");
                     } finally { glDeleteFramebuffers(buffers); glDeleteTextures(planes); }
                     yield "0";
                 }
@@ -582,7 +730,7 @@ public final class GpuBridgeFixture {
                     yield "0";
                 }
                 case "PIPE_REJECT_SCENE" -> {
-                    require(!pipeline.submit(Lane.SCENE, pipeStamp(1), sceneArea(1), ColorSpace.LINEAR, new int[]{0, 0, 0},
+                    require(!pipeline.submit(Lane.SCENE, pipeStamp(1), sceneArea(1), ColorSpace.LINEAR, new int[]{1, 1, 1, 1, 1},
                         pipeWidth, pipeHeight), "The ACTIVE endpoint may not publish SCENE");
                     yield "0";
                 }
@@ -610,11 +758,21 @@ public final class GpuBridgeFixture {
                     yield pinned == null ? "1" : "0";
                 }
                 case "PIPE_PIN_CHECK" -> { verifyScene(pinned, num(args, 1)); yield "0"; }
+                case "PIPE_RETIRED" -> {
+                    int marker = num(args,1);
+                    require(pinned != null && pinned.stamp().cameraSampleId()==marker
+                        && pinned.stamp().width()!=pipeWidth,"Expected a loan from the retired viewport");
+                    size(pinned.stamp().width(),pinned.stamp().height());
+                    try {
+                        checkPixels(new int[]{pinned.texture(0), pinned.texture(1), pinned.texture(2), pinned.texture(3)}, marker, pinned.area());
+                    } finally { size(pipeWidth,pipeHeight); }
+                    yield "0";
+                }
                 case "PIPE_UNPIN" -> { pinned.close(); pinned = null; yield "0"; }
                 case "PIPE_NO_GPU" -> {
                     require(pipeline.backend(pipeWidth, pipeHeight) == 0
                         && pipeline.acquire(Lane.SCENE, pipeStamp(1), sceneArea(1)) == null
-                        && !pipeline.submit(Lane.SCENE, pipeStamp(2), sceneArea(2), ColorSpace.LINEAR, new int[]{0, 0, 0}, pipeWidth, pipeHeight),
+                        && !pipeline.submit(Lane.SCENE, pipeStamp(2), sceneArea(2), ColorSpace.LINEAR, new int[]{1, 1, 1, 1, 1}, pipeWidth, pipeHeight),
                         "Unavailable extensions leave the local world to the native drawing path");
                     yield "0";
                 }
@@ -679,9 +837,9 @@ public final class GpuBridgeFixture {
 
         private void verifyScene(ZoneGpuFrames.Image image, int marker) {
             require(image != null && image.stamp().equals(pipeStamp(marker)) && image.area().equals(sceneArea(marker))
-                && image.colorSpace() == ColorSpace.LINEAR, "Scene stamp, ROI and all textures are from one borrowed slot");
+                && image.colorSpace() == ColorSpace.LINEAR_FRAGMENTS, "Scene stamp, ROI and all textures are from one borrowed slot");
             size(pipeWidth, pipeHeight);
-            checkPixels(new int[]{image.texture(0), image.texture(1), image.texture(2)}, marker, image.area());
+            checkPixels(new int[]{image.texture(0), image.texture(1), image.texture(2), image.texture(3)}, marker, image.area());
         }
 
         void stopPipe() throws Exception {
@@ -733,7 +891,8 @@ public final class GpuBridgeFixture {
                     int slot = num(args, 1);
                     int status = args[0].equals("END") ? bridge.endWrite(views[slot], num(args, 2) != 0) : bridge.endRead(views[slot]);
                     if (status == OK) views[slot] = null;
-                    yield join(status);
+                    yield status < 0 ? join(status, args[0], slot, bridge.failure(), bridge.timedOut(), bridge.failureHresult())
+                        : join(status);
                 }
                 case "READY" -> {
                     Ready ready = bridge.ready(num(args, 1));
@@ -796,7 +955,18 @@ public final class GpuBridgeFixture {
                 depth.put(y * width + x, ramp(x, y, marker));
             glBindTexture(GL_TEXTURE_2D, textures[1]);
             glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, GL_RED, GL_FLOAT, depth);
-            writeNativePixels(textures[2], marker);
+            if (textures.length == FORMATS.length) writeNativePixels(textures[2], marker);
+            else for (int tile = 0; tile < 4; tile++) {
+                for (int y = 0; y < height / 2; y++) for (int x = 0; x < width / 2; x++)
+                    rgba.putInt((y * (width / 2) + x) * 4, tilePixel(x, y, marker, tile));
+                glBindTexture(GL_TEXTURE_2D, textures[tile + 2]);
+                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width / 2, height / 2, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+            }
+            for (int y = 0; y < height; y++) for (int x = 0; x < width; x++)
+                rgba.putInt((y * width + x) * 4, solidPixel(x, y, marker));
+            glBindTexture(GL_TEXTURE_2D, textures[textures.length - 1]);
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+            glBindTexture(GL_TEXTURE_2D, 0);
             require(glGetError() == GL_NO_ERROR, "OpenGL plane upload failed");
         }
 
@@ -814,10 +984,38 @@ public final class GpuBridgeFixture {
             glBindTexture(GL_TEXTURE_2D, textures[2]);
             glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
             glBindTexture(GL_TEXTURE_2D, 0);
-            for (int y = bottom; y < top; y++) for (int x = area.left(); x < area.right(); x++)
-                if (rgba.getInt((y * width + x) * 4) != nativePixel(x, y, marker))
-                    throw new IllegalStateException("Transparency for scene " + marker + " differs at " + x + "," + y);
+            if (area.width() == width && area.height() == height) {
+                // Raw bridge ABI tests copy an arbitrary full-size third plane.
+                for (int y = 0; y < height; y++) for (int x = 0; x < width; x++)
+                    if (rgba.getInt((y * width + x) * 4) != nativePixel(x, y, marker))
+                        throw new IllegalStateException("Raw plane for scene " + marker + " differs at " + x + "," + y);
+            } else {
+                int w = area.width() / 2, h = area.height() / 2;
+                for (int tile = 0; tile < 4; tile++) {
+                    int u = area.left() + (tile % 2) * w, v = bottom + (tile / 2) * h;
+                    for (int y = 0; y < h; y++) for (int x = 0; x < w; x++)
+                        if (rgba.getInt(4 * ((y + v) * width + x + u)) != tilePixel(area.left() / 2 + x, bottom / 2 + y, marker, tile))
+                            throw new IllegalStateException("Scene " + marker + " tile " + tile + " differs at " + x + "," + y);
+                }
+            }
+            glBindTexture(GL_TEXTURE_2D, textures[3]);
+            glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+            glBindTexture(GL_TEXTURE_2D, 0);
+            for (int y = bottom; y < top; y++) for (int x = area.left(); x < area.right(); x++) {
+                if (rgba.getInt((y * width + x) * 4) != solidPixel(x, y, marker))
+                    throw new IllegalStateException("Solid RGB/log-depth for scene " + marker + " differs at " + x + "," + y);
+            }
             require(glGetError() == GL_NO_ERROR, "OpenGL scene read failed");
+        }
+
+        private static int solidPixel(int x, int y, int marker) {
+            // Include sky with nonzero RGB to catch accidental alpha blending or premultiplication.
+            int code = (x + 3 * y + marker) & 255;
+            return ((marker ^ 127) & 255) << 24 | ((y + 91) & 255) << 16 | ((x ^ y) & 255) << 8 | code;
+        }
+
+        private static int tilePixel(int x, int y, int marker, int tile) {
+            return (x & 255) << 24 | (y & 255) << 16 | (marker & 255) << 8 | (x + 3 * y + 41 * tile & 255);
         }
 
         private static int opaque(int x, int y, int marker) {
@@ -851,7 +1049,20 @@ public final class GpuBridgeFixture {
                     throw new IllegalStateException("Native lane " + kind + " differs at " + x + "," + y);
         }
 
+        private static int layerBuffer(int color, int depth) {
+            int fbo = framebuffer(color);
+            glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, depth, 0);
+            require(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE, "Layer framebuffer incomplete");
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            return fbo;
+        }
+
         private int texture(int internal, int format, int type) {
+            return texture(internal, format, type, width, height);
+        }
+
+        private int texture(int internal, int format, int type, int width, int height) {
             int texture = glGenTextures();
             glBindTexture(GL_TEXTURE_2D, texture);
             glTexImage2D(GL_TEXTURE_2D, 0, internal, width, height, 0, format, type, 0L);

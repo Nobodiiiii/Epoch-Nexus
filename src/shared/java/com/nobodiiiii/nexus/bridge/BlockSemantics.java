@@ -55,6 +55,13 @@ public final class BlockSemantics {
             }
             return s.toString();
         }
+        // The all-sided legacy texture has no axis bits. Its flattened vertical
+        // spelling is the only one the inverse projection can round-trip.
+        if (wood(name,"_bark") && !s.has("Properties")) {
+            SnbtFields properties=new SnbtFields();
+            properties.put("axis","y");
+            s.raw("Properties",properties.toString());
+        }
         s.put("Name",alias(name));
         return s.toString();
     }
@@ -107,7 +114,6 @@ public final class BlockSemantics {
         else if(name.equals("minecraft:cauldron")&&!p.has("level"))p.put("level","0");
         if(name.equals("minecraft:grass_path"))s.put("Name","minecraft:dirt_path");
         if(Arrays.asList("minecraft:sunflower","minecraft:lilac","minecraft:tall_grass","minecraft:large_fern","minecraft:rose_bush","minecraft:peony").contains(name)&&p.get("half").equals("upper"))s.put("Name","minecraft:peony");
-        if(BlockSemantics.wood(name,"_wood")&&p.get("axis").equals("y"))p.remove("axis");
         if(!p.empty())s.raw("Properties",p.toString());else s.remove("Properties");return s.toString();
     }
     public static boolean matches(String name,Map<String,String> requested,Map<String,String> expected) {

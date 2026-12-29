@@ -1,10 +1,12 @@
 package com.nobodiiiii.nexus.box;
 
+import com.nobodiiiii.nexus.bridge.TestFiles;
 import com.nobodiiiii.nexus.box.BoundaryTransferLedger.Endpoint;
 import com.nobodiiiii.nexus.box.BoundaryTransferLedger.Kind;
 import com.nobodiiiii.nexus.box.BoundaryTransferLedger.Next;
 import com.nobodiiiii.nexus.box.BoundaryTransferLedger.Observation;
 import com.nobodiiiii.nexus.box.BoundaryTransferLedger.Phase;
+import com.nobodiiiii.nexus.box.BoundaryTransferLedger.Receipt;
 import com.nobodiiiii.nexus.box.BoundaryTransferLedger.ReceiptState;
 import com.nobodiiiii.nexus.box.BoundaryTransferLedger.Resource;
 import com.nobodiiiii.nexus.box.BoundaryTransferLedger.Transfer;
@@ -15,8 +17,6 @@ import com.nobodiiiii.nexus.zone.ZoneBounds;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardOpenOption;
-import java.util.Comparator;
 import java.util.List;
 import java.util.UUID;
 
@@ -32,12 +32,12 @@ public final class BlockBoxCoreTest {
         try {
             var manifest = manifestAndProxies(directory);
             for (Resource resource : List.of(APPLES, WATER, POWER)) complete(directory, manifest, resource);
+            for (var resource : List.of(APPLES.withAmount(4096), WATER.withAmount(16000), Resource.energy(1000000)))
+                partial(directory, manifest, resource);
             rollback(directory, manifest);
             replayAndBudget(directory, manifest);
         } finally {
-            try (var paths = Files.walk(directory)) {
-                for (var path : paths.sorted(Comparator.reverseOrder()).toList()) Files.delete(path);
-            }
+            TestFiles.deleteTree(directory);
         }
         System.out.println("PASS 方块盒清单、占位位图、物/流/电预留、断点重放和防重复入账");
     }
@@ -46,7 +46,7 @@ public final class BlockBoxCoreTest {
         var manifest = new BlockBoxManifest(UUID.randomUUID(), ZoneBounds.blockBox(1, 4, 0, 4, 8, 4),
             MAIN.instanceId(), PEER.instanceId(), "1.18.2", BlockBoxManifest.State.CREATING, 1, 1);
         manifest.save(world);
-        check(Files.isDirectory(manifest.peerWorld(world)) && manifest.ledgerPath(world).endsWith("transfer-ledger.jsonl"),
+        check(Files.isDirectory(manifest.peerWorld(world)) && manifest.ledgerPath(world).endsWith("transfer-pending.json"),
             "独立方块盒磁盘布局");
         var active = new BlockBoxManifest(manifest.zoneId(), manifest.bounds(), MAIN.instanceId(), PEER.instanceId(),
             "1.18.2", BlockBoxManifest.State.ACTIVE, 2, 3);
@@ -61,6 +61,17 @@ public final class BlockBoxCoreTest {
             check(ProxyBlockFlags.unpack(flags.pack()).equals(flags), "占位位图往返");
         }
         check(ProxyBlockFlags.unpack(0).equals(ProxyBlockFlags.AIR), "清除占位使用规范 AIR");
+        for (boolean lava : new boolean[]{false, true}) for (int level = 0; level <= 15; level++) {
+            var flags = ProxyBlockFlags.liquid(lava, level);
+            check(flags.level() == Math.min(level, 8) && flags.lightLevel() == (lava ? 15 : 0)
+                && flags.pack() >>> 9 == 0 && ProxyBlockFlags.unpack(flags.pack()).equals(flags), "液位与能力位独立");
+        }
+        for (var shape : CollisionShape.values()) for (int light = 0; light < 16; light++) for (int mask = 0; mask < 8; mask++) {
+            var flags = new ProxyBlockFlags(Presence.PROXY, shape, light % 2 == 0, light, mask, ProxyBlockFlags.Fluid.WATERLOGGED, 0);
+            check(flags.pack() >>> 9 == mask && ProxyBlockFlags.unpack(flags.pack()).equals(flags), "含水方块保留属性");
+        }
+        expect(IllegalArgumentException.class, () -> ProxyBlockFlags.unpack(15 | (19 << 4)), "拒绝未知液位");
+        expect(IllegalArgumentException.class, () -> ProxyBlockFlags.unpack(15 | (1 << 9)), "液体不能携带物品能力");
         expect(IllegalArgumentException.class, () -> ProxyBlockFlags.unpack(4097), "拒绝保留位");
         expect(IllegalArgumentException.class, () -> ProxyBlockFlags.unpack(15), "拒绝未知形状");
         expect(IllegalArgumentException.class, () -> ProxyBlockFlags.unpack(8), "空气不能带形状");
@@ -68,24 +79,11 @@ public final class BlockBoxCoreTest {
             ProxyBlockFlags.CAP_ITEM | ProxyBlockFlags.CAP_FLUID | ProxyBlockFlags.CAP_ENERGY);
         check(proxy.needsBlockEntity(true) && !proxy.needsBlockEntity(false) && !ProxyBlockFlags.AIR.needsBlockEntity(true),
             "仅贴面且有能力时需要代理 BE");
-        var first = new ProxyDeltaBatch.Change(1, 5, 1, proxy);
-        var second = new ProxyDeltaBatch.Change(2, 8, 1, proxy);
-        var clear = new ProxyDeltaBatch.Change(1, 5, 1, ProxyBlockFlags.AIR);
-        var batch = batch(active, List.of(first, second, clear));
-        check(batch.changes().equals(List.of(clear, second)) && ProxyDeltaBatch.read(batch.json()).equals(batch), "同格最后状态覆盖并保持编码往返");
-        batch.validateFor(active);
-        expect(IllegalArgumentException.class, () -> batch.validateFor(manifest), "旧代次批次失效");
-        var interior = batch(active, List.of(new ProxyDeltaBatch.Change(2, 5, 1, proxy)));
-        expect(IllegalArgumentException.class, () -> interior.validateFor(active), "盒内部无跨界代理能力");
         return loaded;
     }
 
-    private static ProxyDeltaBatch batch(BlockBoxManifest manifest, List<ProxyDeltaBatch.Change> changes) {
-        return new ProxyDeltaBatch(manifest.zoneId(), manifest.geometryRevision(), manifest.scopeEpoch(), 7, changes);
-    }
-
     private static void complete(Path directory, BlockBoxManifest manifest, Resource resource) throws Exception {
-        Path journal = directory.resolve(resource.kind() + ".jsonl");
+        Path journal = directory.resolve(resource.kind() + ".json");
         Path sourceFile = directory.resolve(resource.kind() + "-source.json");
         Path targetFile = directory.resolve(resource.kind() + "-target.json");
         var tx = transfer(manifest, resource);
@@ -126,8 +124,50 @@ public final class BlockBoxCoreTest {
         }
     }
 
+    private static void partial(Path directory, BlockBoxManifest manifest, Resource resource) throws Exception {
+        var tx = transfer(manifest, resource);
+        var initial = BoundaryBufferState.proxy(MAIN).insert(resource).state();
+        check(TransferActions.outgoing(initial,resource.kind()).equals(resource), "出站批次保留完整数量");
+        var debit = initial.debit(tx);
+        var count = resource.amount() / 3;
+        var credit = TransferActions.nativeOperation(tx,Next.CREDIT_TARGET,debit.receipt(),null,
+            (put, amount) -> put && amount == resource.amount() ? count : 0);
+        check(credit.amount() == count && Receipt.read(credit.json()).equals(credit), "部分入账数量持久化");
+        check(TransferActions.nativeOperation(tx,Next.CREDIT_TARGET,debit.receipt(),credit,
+            (put,amount) -> { throw new AssertionError("重复投递"); }).equals(credit), "重复请求返回首次入账量");
+
+        Path journal = directory.resolve("partial.json"), balance = directory.resolve("reserved.json");
+        try (var ledger = BoundaryTransferLedger.open(journal)) {
+            ledger.begin(tx);
+            check(ledger.advance(tx.txId(), Observation.confirmed(debit.receipt()), Observation.confirmed(credit))
+                == Next.SETTLE_SOURCE, "等待部分结算");
+            debit.state().save(balance);
+        }
+        try (var ledger = BoundaryTransferLedger.open(journal)) {
+            var held = BoundaryBufferState.load(balance);
+            check(held.extract(resource).amount()==0 && ledger.recover(tx.txId(),observation(held,tx),
+                Observation.confirmed(credit))==Next.SETTLE_SOURCE, "重新加载时保持预留");
+            var settled = held.finish(credit);
+            check(settled.receipt().amount()==count && settled.state().extract(resource).amount()==resource.amount()-count
+                && settled.state().finish(credit).state()==settled.state(), "只扣一次实际入账量");
+            check(ledger.advance(tx.txId(),Observation.confirmed(settled.receipt()),Observation.confirmed(credit))
+                ==Next.DONE, "部分结算完成");
+        }
+
+        var taken = TransferActions.nativeOperation(tx,Next.DEBIT_SOURCE,null,null,(put,amount)->count);
+        var staged = BoundaryBufferState.proxy(PEER).credit(taken);
+        check(staged.receipt().amount()==count && staged.state().extract(resource).amount()==count,
+            "预览后库存减少，代理只接收实际提取量");
+        var rejected = new Receipt(tx,ReceiptState.REJECTED);
+        var refund = TransferActions.nativeOperation(tx,Next.ROLLBACK_SOURCE,rejected,taken,(put,amount)->count-1);
+        check(refund.amount()==1 && TransferActions.nativeOperation(tx,Next.ROLLBACK_SOURCE,rejected,refund,
+            (put,amount)->put && amount==1 ? amount : 0).state()==ReceiptState.ROLLED_BACK, "部分退还后只补余量");
+        expect(IllegalArgumentException.class, () -> new Receipt(tx,ReceiptState.CREDITED,resource.amount()+1),
+            "不能超额结算");
+    }
+
     private static void rollback(Path directory, BlockBoxManifest manifest) throws Exception {
-        Path journal = directory.resolve("rollback.jsonl");
+        Path journal = directory.resolve("rollback.json");
         var tx = transfer(manifest, APPLES);
         var source = new BoundaryBufferState(MAIN, 1, 7, 1000, 1000).insert(APPLES).state();
         var target = new BoundaryBufferState(PEER, 1, 4, 1000, 1000);
@@ -163,7 +203,7 @@ public final class BlockBoxCoreTest {
     }
 
     private static void replayAndBudget(Path directory, BlockBoxManifest manifest) throws Exception {
-        Path journal = directory.resolve("budget.jsonl");
+        Path journal = directory.resolve("budget.json");
         var first = transfer(manifest, POWER);
         try (var ledger = BoundaryTransferLedger.open(journal)) {
             ledger.begin(first);
@@ -176,13 +216,33 @@ public final class BlockBoxCoreTest {
             check(batch.size() == BoundaryTransferLedger.MAX_WORK_PER_TICK && batch.get(0).equals(first.txId())
                 && !batch.contains(ledger.work(1).get(0)), "按 tick 上限轮换，未处理事务不饿死");
         }
-        long committedLength = Files.size(journal);
-        Files.writeString(journal, "{\"record\":", StandardOpenOption.APPEND);
+        check(Files.size(journal) > 0, "正常关闭保留在途转运");
         try (var ledger = BoundaryTransferLedger.open(journal)) {
-            check(Files.size(journal) == committedLength && ledger.entry(first.txId()) != null, "截断断电尾并保留完整记录");
+            check(ledger.entry(first.txId()) != null && ledger.hasPending(), "重新打开未结账转运");
         }
-        Files.writeString(journal, "{\"record\":{},\"crc32c\":0}\n", StandardOpenOption.APPEND);
-        expect(IOException.class, () -> { try (var ignored = BoundaryTransferLedger.open(journal)) {} }, "完整但损坏的记录拒绝继续写");
+        Files.writeString(journal, "{}");
+        expect(IOException.class, () -> { try (var ignored = BoundaryTransferLedger.open(journal)) {} }, "拒绝无效的待结算文件");
+        var hot = directory.resolve("hot.json");
+        UUID oldest = null;
+        try (var ledger = BoundaryTransferLedger.open(hot)) {
+            var source = buffer(MAIN).insert(POWER).state();
+            var target = buffer(PEER);
+            for (int i = 0; i < 2048; i++) {
+                var tx = transfer(manifest, POWER);
+                ledger.begin(tx);
+                var debit = source.debit(tx);
+                var credit = target.credit(debit.receipt());
+                var settled = debit.state().finish(credit.receipt());
+                check(ledger.advance(tx.txId(), Observation.confirmed(settled.receipt()),
+                    Observation.confirmed(credit.receipt())) == Next.DONE, "热路径结算");
+                if (i == 0) oldest = tx.txId();
+                check(ledger.begin(tx).complete(), "近期重复请求不能扣两次");
+                check(!settled.state().reservationsOnly().hasCustody(), "结算后无残余预留");
+                check(!Files.exists(hot), "转运期间不得逐笔写盘");
+            }
+            check(ledger.entry(oldest) == null && !ledger.hasPending(), "已结清历史有界");
+        }
+        check(!Files.exists(hot), "正常退出时无需写入已结清历史");
     }
 
     private static BoundaryBufferState buffer(Endpoint endpoint) {

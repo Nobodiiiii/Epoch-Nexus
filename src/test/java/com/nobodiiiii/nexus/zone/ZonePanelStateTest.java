@@ -12,6 +12,13 @@ public final class ZonePanelStateTest {
         check(ZonePanelState.cell(center, 0, 8).equals(new ChunkKey(-16, 8)), "negative and positive grid offsets");
         check(ZonePanelState.cell(new ChunkKey(-ChunkKey.LIMIT, 0), 0, 4) == null, "world edge cell");
         check(state.add(center) == null && state.confirmation() == null, "disconnected");
+        var classic = new ZonePanelState.Target("A", "A", "1.12.2", "Forge", "menu", true, false, "");
+        var clean = new ZonePanelState.Target("B", "B", "1.12.2", "Cleanroom", "menu", true, false, "");
+        state.update(new ZonePanelState.View(List.of(clean, classic), Set.of(), "", "connected", "", true, true));
+        check(state.versionLabel(classic).equals("1.12.2 Forge") && state.versionLabel(clean).equals("1.12.2 Cleanroom"),
+            "显示加载器，避免两个 1.12.2 实例混淆");
+        state.select(clean);
+        check(state.toggle(center) == null && state.confirm().value().equals("B"), "选择须绑定到实例而非版本");
         var first = new ZonePanelState.Target("one", "First", "1.18.2", "40.3.12", "local", true, false, "");
         var second = new ZonePanelState.Target("two", "Second", "1.18.2", "40.3.12", "external", true, false, "");
         state.update(new ZonePanelState.View(List.of(first, second), Set.of(), "", "connected", "", true, true));
@@ -24,15 +31,23 @@ public final class ZonePanelStateTest {
         state.cancel();
         check(state.confirm() == null, "cancelled confirmation");
         state.add(center);
-        check(state.confirm().name().equals("create") && state.confirm() == null, "one-shot confirmation");
+        check(state.confirm().name().equals("createBox") && state.confirm() == null, "one-shot confirmation");
         state.update(new ZonePanelState.View(List.of(first, second), Set.of(center), "one", "gpu", "", false, true));
         state.select(second);
         check(state.selected().equals(first), "bound partner stays selected");
         check(state.toggle(center).name().equals("unlock"), "occupied cell removes");
-        check(state.toggle(new ChunkKey(-11, 4)).name().equals("create") && state.confirmation() == null, "subsequent add is direct");
+        check(state.toggle(new ChunkKey(-11, 4)) == null, "a journal layout cannot receive new native columns");
         check(state.border().value().equals("on"), "border toggle");
         state.requestUnlockAll();
         check(state.confirm().name().equals("unlockAll"), "unlock all confirmation");
+        var owner = java.util.UUID.randomUUID();
+        var column = ZoneBounds.nativeColumn(center, first.version(), owner);
+        state.update(new ZonePanelState.View(List.of(first, second), Set.of(), "one", "gpu", "", true, true,
+            new ZonePanelState.Box(owner, column, "ACTIVE")));
+        check(state.toggle(center).name().equals("releasePart") && state.toggle(center).bounds().partId().equals(owner),
+            "whole column is released by stable identity");
+        check(state.toggle(new ChunkKey(-11, 4)).bounds().isChunkPart() && state.confirmation() == null,
+            "add a second native column to an active layout");
 
         var draft = ZoneBounds.blockBox(-12, 8, 15, -6, 10, 19);
         var blueprint = new ZonePanelState(draft);

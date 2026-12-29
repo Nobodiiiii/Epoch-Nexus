@@ -22,6 +22,18 @@ public final class WorldBinding {
 
     public static WorldBinding open(Path world, String version, String instance) throws IOException {
         Path root = world.toRealPath();
+        WorldBinding existing = existing(root, version);
+        if (existing != null) return existing;
+        Path file = checkedPath(root, MAIN);
+        String id = UUID.randomUUID().toString();
+        AtomicFiles.atomicJson(file, AtomicFiles.objectOf("schema", SCHEMA, "worldId", id,
+            "sourceVersion", version, "sourceInstance", instance, "sourceWorld", ".", "authority", "nexus/authority/" + id));
+        return openMain(file, version);
+    }
+
+    /** Read-only counterpart of open. A world selection must not create a binding. */
+    public static WorldBinding existing(Path world, String version) throws IOException {
+        Path root = world.toRealPath();
         Path file = checkedPath(root, MAIN);
         if (Files.exists(file, LinkOption.NOFOLLOW_LINKS)) return openMain(file, version);
         Path meta = file.getParent();
@@ -33,10 +45,7 @@ public final class WorldBinding {
                     throw new IOException("Missing Epoch Nexus main binding in a non-empty save directory");
             }
         }
-        String id = UUID.randomUUID().toString();
-        AtomicFiles.atomicJson(file, AtomicFiles.objectOf("schema", SCHEMA, "worldId", id,
-            "sourceVersion", version, "sourceInstance", instance, "sourceWorld", ".", "authority", "nexus/authority/" + id));
-        return openMain(file, version);
+        return null;
     }
 
     public static WorldBinding openMain(Path file, String version) throws IOException {

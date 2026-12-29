@@ -29,6 +29,16 @@ final class ClientSettingsSync {
 
     static void fullscreen(Minecraft mc, boolean value) { mc.options.fullscreen = value; }
 
+    static ZoneWindowHandoff.ViewOptions viewOptions(Minecraft mc) {
+        return new ZoneWindowHandoff.ViewOptions(mc.options.fov, mc.options.bobView, mc.options.fovEffectScale);
+    }
+
+    static void applyViewOptions(Minecraft mc, ZoneWindowHandoff.ViewOptions view) {
+        mc.options.fov = view.fov();
+        mc.options.bobView = view.bobView();
+        mc.options.fovEffectScale = (float) view.fovEffectScale();
+    }
+
     static void publishIfChanged(Minecraft mc) {
         if (WorldAccess.mayPublish()) SESSION.capture(() -> capture(mc), false);
     }
@@ -71,10 +81,10 @@ final class ClientSettingsSync {
         settings.heldItemTooltips = options.heldItemTooltips;
         settings.advancedItemTooltips = options.advancedItemTooltips;
         settings.reducedDebugInfo = options.reducedDebugInfo;
-        if (!Boolean.getBoolean("nexus.fixedView")) {
-            settings.fov = options.fov;
-            settings.bobView = options.bobView;
-        }
+        var view = viewOptions(mc);
+        settings.fov = view.fov();
+        settings.bobView = view.bobView();
+        settings.fovEffectScale = view.fovEffectScale();
         settings.soundLevels = new LinkedHashMap<>();
         for (SoundSource category : SoundSource.values())
             settings.soundLevels.put(category.getName(), options.getSoundSourceVolume(category));
@@ -102,10 +112,7 @@ final class ClientSettingsSync {
         chatChanged |= set(options.chatWidth, settings.chatWidth, value -> options.chatWidth = value);
         boolean anyChanged = langChanged || rendererChanged || graphicsChanged || aoChanged || guiChanged
                 || fontChanged || fpsChanged || vsyncChanged || chatChanged;
-        if (!Boolean.getBoolean("nexus.fixedView")) {
-            anyChanged |= set(options.fov, settings.fov, value -> options.fov = value);
-            anyChanged |= set(options.bobView, settings.bobView, value -> options.bobView = value);
-        }
+        // Only the outgoing window can supply the current view. The session file may be older.
         anyChanged |= set(options.gamma, settings.gamma, value -> options.gamma = value);
         anyChanged |= set(options.particles, settings.particles == null ? null : ParticleStatus.byId(settings.particles), value -> options.particles = value);
         anyChanged |= set(options.renderClouds, settings.renderClouds == null ? null : CloudStatus.values()[settings.renderClouds], value -> options.renderClouds = value);
@@ -142,7 +149,7 @@ final class ClientSettingsSync {
             mc.levelRenderer.allChanged();
         if (langChanged) mc.updateTitle();
         if (guiChanged || fontChanged) mc.resizeDisplay();
-        else if (langChanged && mc.screen != null && !(mc.screen instanceof Nexus.FreezeScreen))
+        else if (langChanged && mc.screen != null && !(mc.screen instanceof ForgeBindings.FreezeScreen))
             mc.screen.init(mc, mc.getWindow().getGuiScaledWidth(), mc.getWindow().getGuiScaledHeight());
         if (langChanged || guiChanged || fontChanged || chatChanged) mc.gui.getChat().rescaleChat();
         boolean temporaryPause = options.pauseOnLostFocus;

@@ -30,7 +30,7 @@ final class ActorProjectiles {
     }
 
     private static boolean shotField(String version) {
-        return "1.18.2".equals(version) || "1.20.1".equals(version);
+        return GameVersion.supports(version, GameVersion.Feature.PROJECTILE_SHOT);
     }
 
     static String potionItem(WorldObjects.Actor actor, SnbtFields entity) throws IOException {

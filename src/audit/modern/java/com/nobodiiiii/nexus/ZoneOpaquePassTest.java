@@ -18,6 +18,7 @@ import static org.lwjgl.opengl.GL32C.*;
 /** Uses an independent, invisible OpenGL context. No game or desktop input is involved. */
 public final class ZoneOpaquePassTest {
     public static void main(String[] args) throws Exception {
+        ZoneLocalSession.install(ModernSessionPlatform.INSTANCE);
         check(ZoneBorder.visible("auto", "ACTIVE"), "激活时区默认显示边框");
         check(ZoneBorder.visible("on", "ACTIVE"), "on 显示激活时区边框");
         check(!ZoneBorder.visible("off", "ACTIVE"), "off 隐藏激活时区边框");
@@ -35,14 +36,19 @@ public final class ZoneOpaquePassTest {
             glfwMakeContextCurrent(window);
             GL.createCapabilities();
             verify();
+            verifyBackground();
             verifyBorderless(window);
+            verifyUndergroundMesh();
             verifyMovingSurface(64);
+            verifyMovingSurface(57);
             verifyMovingSurface(-48);
             verifyActorAttachments();
             ZoneTransportCompositeTest.verify();
             ZoneTranslucentPassTest.verify();
             verifyOverlay();
             verifyScreenBlending();
+            verifyBorderTint();
+            verifyLandingFrame();
         } finally {
             if (window != 0) glfwDestroyWindow(window);
             glfwTerminate();
@@ -66,7 +72,7 @@ public final class ZoneOpaquePassTest {
         check(mode == monitor.getCurrentMode(), "Borderless uses the desktop mode even with a preferred resolution");
         int decor = glfwGetWindowAttrib(handle, GLFW_DECORATED);
         int iconify = glfwGetWindowAttrib(handle, GLFW_AUTO_ICONIFY);
-        var saved = new BorderlessWindow.Restore(monitor.getX() + 40, monitor.getY() + 60, 640, 360, false);
+        var saved = new ZoneWindowHandoff.Restore(monitor.getX() + 40, monitor.getY() + 60, 640, 360, false);
         int[] x = new int[1], y = new int[1], w = new int[1], h = new int[1];
         for (int cycle = 0; cycle < 2; cycle++) {
             BorderlessWindow.remember(handle, saved);
@@ -78,7 +84,7 @@ public final class ZoneOpaquePassTest {
                 && glfwGetWindowAttrib(handle, GLFW_AUTO_ICONIFY) == GLFW_FALSE && glfwGetWindowAttrib(handle, GLFW_VISIBLE) == GLFW_FALSE
                 && x[0] == monitor.getX() && y[0] == monitor.getY() && w[0] == mode.getWidth() && h[0] == mode.getHeight(),
                 "隐藏窗口覆盖桌面，保持非独占、无边框和不自动最小化");
-            BorderlessWindow.remember(handle, new BorderlessWindow.Restore(x[0], y[0], w[0], h[0], false));
+            BorderlessWindow.remember(handle, new ZoneWindowHandoff.Restore(x[0], y[0], w[0], h[0], false));
             applyPlacement(BorderlessWindow.prepareMonitor(handle, 0, 0, 0, 800, 600, -1));
             glfwGetWindowPos(handle, x, y);
             glfwGetWindowSize(handle, w, h);
@@ -96,7 +102,8 @@ public final class ZoneOpaquePassTest {
         var colors = new HashSet<Integer>();
         ZoneBorder.Box display = null;
         for (var state : BlockBoxManifest.State.values()) {
-            var manifest = new BlockBoxManifest(id, bounds, "main-instance", "peer-instance", "1.18.2", state, 1, 3);
+            var selected = state == BlockBoxManifest.State.ARCHIVED ? ZoneBounds.emptyBox(0,0,0) : bounds;
+            var manifest = new BlockBoxManifest(id, selected, "main-instance", "peer-instance", "1.18.2", state, 1, 3);
             display = ZoneBorder.boxDisplay(display, "auto", manifest);
             if (state == BlockBoxManifest.State.ARCHIVED) {
                 check(display == null, "方块盒归档后须立即清理包裹框");
@@ -117,26 +124,85 @@ public final class ZoneOpaquePassTest {
         System.out.println("PASS 方块盒四个生命周期颜色、双端同轮廓、12 根实体棱及归档清理");
     }
 
-    private static void verifyMovingSurface(int surfaceY) throws Exception {
+    private static void verifyUndergroundMesh() throws Exception {
         if (!RenderSystem.isOnRenderThread()) RenderSystem.initRenderThread();
         RegistryAudit.bootstrap();
-        verifyNativeView();
-        var mesh = net.minecraft.client.renderer.chunk.ChunkRenderDispatcher.RenderChunk.class
-            .getConstructor(net.minecraft.client.renderer.chunk.ChunkRenderDispatcher.class,
-                int.class, int.class, int.class, int.class).newInstance(null, 0, 0, surfaceY, 0);
+        var upper = NativeMeshFixture.mesh(64);
+        var mesh = NativeMeshFixture.mesh(48);
+        upper.setOrigin(-96, 64, 208);
+        mesh.setOrigin(-96, 48, 208);
         var origin = mesh.getOrigin().immutable();
-        var solid = net.minecraft.client.renderer.RenderType.solid();
-        var surface = new net.minecraft.client.renderer.chunk.ChunkRenderDispatcher.CompiledChunk();
+        try {
+            var surface = NativeMeshFixture.compiled();
+            markSolid(surface);
+            upper.compiled.set(surface);
+            upper.setNotDirty();
+            var column = new com.nobodiiiii.nexus.bridge.ChunkKey(-6, 13);
+            var bounds = ZoneBounds.fullColumn(column, -64, 320);
+            var camera = new ZoneCameraMath.CameraFramePacket(1, new ZoneCameraMath.Vec3(-88.76, 58.62, 212.85),
+                -210.48f, 43.50f, 0, 70, .05f, 512, 2560, 1600, .5f, 8, 1, 1, bounds);
+            check(ZoneCameraMath.visibleSection(camera, column, 48),
+                "矿洞视点必须能选中脚下的区段");
+            if (NativeMeshFixture.AIR != null) {
+                mesh.compiled.set(NativeMeshFixture.AIR);
+                mesh.setNotDirty();
+                ZoneSectionVisibility.prepareMesh(mesh, origin, false, true);
+                check(mesh.isDirty() && mesh.compiled.get() == NativeMeshFixture.UNCOMPILED,
+                    "填入地形后不能继续使用预热得到的空气区段");
+            }
+            mesh.setNotDirty();
+            check(!ZoneSectionVisibility.retryVisible(mesh, origin, 0)
+                && !ZoneSectionVisibility.retryVisible(mesh, origin, 249_000_000L)
+                && ZoneSectionVisibility.retryVisible(mesh, origin, 250_000_000L)
+                && !ZoneSectionVisibility.retryVisible(mesh, origin, 251_000_000L),
+                "原生上传须有完成时间，持续未编译的可见地下区段须可重试");
+            check(!ZoneSectionVisibility.retryVisible(upper, upper.getOrigin(), 2_000_000_000L)
+                && !upper.isDirty() && upper.compiled.get() == surface, "重建矿洞区段不得丢弃地表");
+            mesh.compiled.set(surface);
+            check(ZoneSectionVisibility.meshReady(mesh, origin)
+                && !ZoneSectionVisibility.retryVisible(mesh, origin, 2_000_000_000L), "矿洞上传后应结束重试");
+            var enclosed = NativeMeshFixture.compiled();
+            mesh.compiled.set(enclosed);
+            ZoneSectionVisibility.prepareMesh(mesh, origin, false, true);
+            check(!mesh.isDirty() && ZoneSectionVisibility.meshReady(mesh, origin)
+                && !ZoneSectionVisibility.retryVisible(mesh, origin, 2_000_000_000L),
+                "完全遮挡的有效地下网格不应重复编译");
+            mesh.compiled.set(NativeMeshFixture.UNCOMPILED);
+            check(!ZoneSectionVisibility.retryVisible(mesh, origin, 3_000_000_000L),
+                "恢复后的区段不能继承过期重试");
+            mesh.setOrigin(-80, 48, 208);
+            check(!ZoneSectionVisibility.retryVisible(mesh, mesh.getOrigin(), 4_000_000_000L),
+                "重用网格槽时不能沿用旧位置的超时");
+            System.out.println("PASS underground air-to-terrain rebuild, delayed native retry and enclosed mesh stability");
+        } finally {
+            ZoneSectionVisibility.clear();
+            mesh.releaseBuffers();
+            upper.releaseBuffers();
+        }
+    }
+
+    private static void markSolid(Object surface) throws Exception {
         var layers = surface.getClass().getDeclaredField("hasBlocks");
         layers.setAccessible(true);
         @SuppressWarnings("unchecked")
         var drawn = (java.util.Set<net.minecraft.client.renderer.RenderType>) layers.get(surface);
-        drawn.add(solid);
-        if (surface.hasNoRenderableLayers()) {
+        drawn.add(net.minecraft.client.renderer.RenderType.solid());
+        if ((boolean) surface.getClass().getMethod("hasNoRenderableLayers").invoke(surface)) {
             var empty = surface.getClass().getDeclaredField("isCompletelyEmpty");
             empty.setAccessible(true);
             empty.setBoolean(surface, false);
         }
+    }
+
+    private static void verifyMovingSurface(int surfaceY) throws Exception {
+        if (!RenderSystem.isOnRenderThread()) RenderSystem.initRenderThread();
+        RegistryAudit.bootstrap();
+        verifyNativeView();
+        var mesh = NativeMeshFixture.mesh(surfaceY & ~15);
+        var origin = mesh.getOrigin().immutable();
+        var solid = net.minecraft.client.renderer.RenderType.solid();
+        var surface = NativeMeshFixture.compiled();
+        markSolid(surface);
         int w = 96, h = 64;
         int color = ZoneOpaquePass.texture(GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, w, h);
         int depth = ZoneOpaquePass.texture(GL_DEPTH_COMPONENT32F, GL_DEPTH_COMPONENT, GL_FLOAT, w, h);
@@ -191,14 +257,14 @@ public final class ZoneOpaquePassTest {
                 glViewport(0, 0, w, h);
                 glDisable(GL_SCISSOR_TEST);
                 clear(0, 0, 0, 1);
-                var empty = new net.minecraft.client.renderer.chunk.ChunkRenderDispatcher.CompiledChunk();
+                var empty = NativeMeshFixture.compiled();
                 mesh.compiled.set(empty);
                 if (frame % 2 == 0) mesh.setNotDirty();
                 else mesh.setDirty(false);
                 check(empty.isEmpty(solid), "原生空编译结果应跳过 solid 绘制");
                 ZoneSectionVisibility.prepareMesh(mesh, origin, frame % 2 == 0, true);
                 mesh.setNotDirty(); // Native async scheduling clears dirty before the upload completes.
-                check(empty != net.minecraft.client.renderer.chunk.ChunkRenderDispatcher.CompiledChunk.UNCOMPILED
+                check(empty != NativeMeshFixture.UNCOMPILED
                     && !ZoneSectionVisibility.meshReady(mesh, origin), "旧空编译结果在新网格上传前必须拒发");
                 capture.capture(camera, rect, source, depth, w, h);
                 check(sample(capture.depthFramebuffer(), w / 2, h / 2, GL_RED) == Float.POSITIVE_INFINITY,
@@ -212,11 +278,15 @@ public final class ZoneOpaquePassTest {
                 glEnable(GL_SCISSOR_TEST);
                 glScissor(rect.left, h - rect.bottom, rect.right - rect.left, rect.bottom - rect.top);
                 mesh.compiled.set(surface);
-                check(ZoneSectionVisibility.meshReady(mesh, origin) && !mesh.getCompiledChunk().isEmpty(solid), "新编译结果必须恢复地表绘制");
+                check(ZoneSectionVisibility.meshReady(mesh, origin) && !mesh.compiled.get().isEmpty(solid), "新编译结果必须恢复地表绘制");
                 mesh.setDirty(false);
                 ZoneSectionVisibility.prepareMesh(mesh, origin, false, true);
-                check(mesh.getCompiledChunk() == surface && mesh.isDirty() && ZoneSectionVisibility.meshReady(mesh, origin),
+                check(mesh.compiled.get() == surface && mesh.isDirty() && ZoneSectionVisibility.meshReady(mesh, origin),
                     "普通更新必须保留可用地表网格直至替换结果上传");
+                mesh.setNotDirty();
+                ZoneSectionVisibility.prepareMesh(mesh, origin, true, true, true);
+                check(mesh.isDirty() && ZoneSectionVisibility.meshReady(mesh, origin),
+                    "邻列变化时旧网格仍可见，原生替换任务已请求");
                 mesh.setNotDirty();
                 glDrawArrays(GL_TRIANGLES, 0, 6);
                 // The same camera can be drawn again after the native render queue uploads the surface.
@@ -261,7 +331,8 @@ public final class ZoneOpaquePassTest {
         glDisable(GL_SCISSOR_TEST);
         glColorMask(true, true, true, true);
         glDepthMask(true);
-        try (var capture = new ZoneOpaquePass()) {
+        try (var capture = new ZoneOpaquePass(); var actors = new ZoneActorDepth()) {
+            var crop = new com.nobodiiiii.nexus.zone.ZoneFrameWire.Area(0, 0, size, size);
             for (int i = 0; i < source.length; i++) {
                 color[i] = ZoneOpaquePass.texture(GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, size, size);
                 depth[i] = ZoneOpaquePass.texture(GL_DEPTH_COMPONENT32F, GL_DEPTH_COMPONENT, GL_FLOAT, size, size);
@@ -272,9 +343,13 @@ public final class ZoneOpaquePassTest {
             var items = new ZoneOpaquePass.Source(color[1], depth[1], size, size);
             glBindFramebuffer(GL_DRAW_FRAMEBUFFER, source[0]);
             clear(.25f, .25f, .25f, hardwareDepth(camera, 7));
+            actors.begin(source[0], camera, crop);
             glEnable(GL_SCISSOR_TEST);
             stampActor(1, new float[]{1, 0, 0, 1}, hardwareDepth(camera, 3));
             stampActor(2, new float[]{0, 0, 1, 1}, hardwareDepth(camera, 5));
+            stampActor(6, new float[]{1, 0, 0, 1}, hardwareDepth(camera, 3));
+            actors.end(source[0], camera);
+            stampActor(6, new float[]{0, 1, 0, 1}, hardwareDepth(camera, 2));
             glDisable(GL_SCISSOR_TEST);
             glBindFramebuffer(GL_DRAW_FRAMEBUFFER, source[1]);
             glClearBufferfv(GL_COLOR, 0, new float[]{0, 0, 0, 0});
@@ -283,15 +358,25 @@ public final class ZoneOpaquePassTest {
             stampActor(3, new float[]{.5f, 0, 0, .5f}, hardwareDepth(camera, 4));
             stampActor(4, new float[]{1, 0, 0, 1}, hardwareDepth(camera, 9));
             stampActor(5, new float[]{0, 0, 0, 0}, hardwareDepth(camera, 1));
+            stampActor(7, new float[]{.5f, 0, 0, .5f}, hardwareDepth(camera, 7));
             glDisable(GL_SCISSOR_TEST);
 
             capture.capture(camera, null, world, items);
-            float[] expectedDepth = {7, 3, 5, 4, 7, 7};
-            float[] expectedRed = {.25f, 1, 0, .625f, .25f, .25f};
+            float[] expectedDepth = {7, 3, 5, 4, 7, 7, 2, 7};
+            float[] expectedRed = {.25f, 1, 0, .625f, .25f, .25f, 0, .625f};
             for (int x = 0; x < expectedRed.length; x++) {
                 check(close(sample(capture.depthFramebuffer(), x, 4, GL_RED), expectedDepth[x]), "Actor capture R32F " + x);
                 check(Math.abs(sample(capture.colorFramebuffer(), x, 4, GL_RGBA) - expectedRed[x]) < .01f, "Actor capture RGBA8 " + x);
             }
+            capture.capture(camera, null, world, items, actors.range(source[0], camera, crop));
+            for (int x = 0; x < size; x++) {
+                float signed = x >= 1 && x <= 3 ? -expectedDepth[x] : expectedDepth[x];
+                check(close(sample(capture.depthFramebuffer(), x, 4, GL_RED), signed), "Native actor ownership " + x);
+            }
+            check(actors.range(source[1], camera, crop) == null && actors.range(source[0], camera(size, size), crop) == null,
+                "Do not reuse actor depths across a target or camera change");
+            actors.begin(source[0], camera, crop);
+            check(actors.range(source[0], camera, crop) == null, "Interrupted draws must drop the previous actor sample");
             check(glGetError() == GL_NO_ERROR, "Actor attachment capture must preserve the GL target state");
             System.out.println("PASS 场景采集中的实体、方块实体与 Fabulous 物品层颜色和深度，遮挡及透明像素");
         } finally {
@@ -458,6 +543,178 @@ public final class ZoneOpaquePassTest {
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
         glTexImage2D(GL_TEXTURE_2D, 0, internal, 4, 4, 0, format, type, (ByteBuffer) null);
         return id;
+    }
+
+    private static void verifyBorderTint() {
+        int texture = ZoneOpaquePass.texture(GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, 8, 8);
+        int world = ZoneOpaquePass.framebuffer(texture);
+        int image = ZoneOpaquePass.texture(GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, 8, 8);
+        int screen = ZoneOpaquePass.framebuffer(image);
+        int program = ZoneOpaquePass.program("""
+            #version 150
+            uniform vec4 source;
+            out vec4 color;
+            void main() { color = source; }
+            """, "color");
+        int blit = ZoneOpaquePass.program("""
+            #version 150
+            uniform sampler2D frame;
+            out vec4 color;
+            void main() { color = texelFetch(frame, ivec2(gl_FragCoord.xy), 0); }
+            """, "color");
+        int vao = glGenVertexArrays();
+        try {
+            glBindVertexArray(vao);
+            glViewport(0, 0, 8, 8);
+            glDisable(GL_DEPTH_TEST);
+            glDisable(GL_CULL_FACE);
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, world);
+            glColorMask(true, true, true, true);
+            clearWorld();
+            glUseProgram(program);
+            int tint = glGetUniformLocation(program, "source");
+            RenderSystem.enableBlend();
+            RenderSystem.defaultBlendFunc();
+            glBlendEquation(GL_FUNC_ADD);
+            glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ZERO);
+            float alpha = 11f / 255; // Quantized 4.5% face tint.
+            drawScreen(tint, 0, 1, .12f, 1, .25f, alpha);
+            check(sample(world, 0, 4, GL_RGBA) > .22f, "Border must leave world RGB visible before blitting");
+            glBlendEquationSeparate(GL_FUNC_REVERSE_SUBTRACT, GL_MAX);
+            glColorMaski(0, false, true, true, true);
+            ZoneBorder.drawColors(() -> {
+                // An older bridge or native shader can reset the alpha factors as it binds.
+                glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ZERO);
+                for (int side = 1; side <= 4; side++) drawScreen(tint, side, 1, .12f, 1, .25f, alpha);
+            });
+            var mask = org.lwjgl.BufferUtils.createByteBuffer(4);
+            glGetBooleani_v(GL_COLOR_WRITEMASK, 0, mask);
+            check(mask.get(0) == 0 && mask.get(3) != 0 && glGetInteger(GL_BLEND_EQUATION_RGB) == GL_FUNC_REVERSE_SUBTRACT
+                && glGetInteger(GL_BLEND_EQUATION_ALPHA) == GL_MAX, "Border must restore write mask and both equations");
+            glColorMask(true, true, true, true);
+            glBlendEquation(GL_FUNC_ADD);
+            glDisable(GL_SCISSOR_TEST);
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, screen);
+            glClearColor(0, 0, 0, 1);
+            glClear(GL_COLOR_BUFFER_BIT);
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, texture);
+            glUseProgram(blit);
+            glUniform1i(glGetUniformLocation(blit, "frame"), 0);
+            glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+            check(sample(screen, 0, 4, GL_RGBA) < .02f, "Missing reproduction of the almost black wall");
+            for (int side = 1; side <= 4; side++)
+                assertPixel(screen, side, .25f - alpha * .13f, .5f + alpha * .5f, .75f - alpha * .5f, 1, "Tinted side " + side);
+            assertPixel(screen, 6, .25f, .5f, .75f, 1, "Outside the four sides");
+            check(glGetError() == GL_NO_ERROR, "Invalid border GL state");
+            System.out.println("PASS reproduced black wall on alpha-aware blit, all four tinted sides retain world color and alpha");
+        } finally {
+            RenderSystem.disableBlend();
+            RenderSystem.defaultBlendFunc();
+            glBlendEquation(GL_FUNC_ADD);
+            glColorMask(true,true,true,true);
+            glUseProgram(0);
+            glBindVertexArray(0);
+            glDeleteVertexArrays(vao);
+            glDeleteProgram(program);
+            glDeleteProgram(blit);
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            glDeleteFramebuffers(screen);
+            glDeleteFramebuffers(world);
+            glDeleteTextures(image);
+            glDeleteTextures(texture);
+        }
+    }
+
+    private static void verifyBackground() {
+        int w = 640, h = 180;
+        int scene = ZoneOpaquePass.texture(GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, w, h);
+        int game = ZoneOpaquePass.framebuffer(scene);
+        int back = ZoneOpaquePass.texture(GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, w, h);
+        int target = ZoneOpaquePass.framebuffer(back);
+        try (var cover = new ZoneBackground()) {
+            glBindFramebuffer(GL_FRAMEBUFFER, game);
+            clearWorld();
+            for (String label : new String[]{"后台实例", "Background instance", "Background instance"}) {
+                glBindFramebuffer(GL_DRAW_FRAMEBUFFER, target);
+                clearWorld();
+                glBindFramebuffer(GL_FRAMEBUFFER, game);
+                glEnable(GL_SCISSOR_TEST);
+                glScissor(0, 0, 1, 1);
+                glColorMask(false, true, false, false);
+                cover.draw(target, w, h, label);
+                var mask = org.lwjgl.BufferUtils.createByteBuffer(4);
+                glGetBooleanv(GL_COLOR_WRITEMASK, mask);
+                check(glGetInteger(GL_READ_FRAMEBUFFER_BINDING) == game && glGetInteger(GL_DRAW_FRAMEBUFFER_BINDING) == game
+                    && glIsEnabled(GL_SCISSOR_TEST) && mask.get(0) == 0 && mask.get(1) != 0 && mask.get(2) == 0 && mask.get(3) == 0,
+                    "后台提示破坏了原生渲染状态");
+                glColorMask(true, true, true, true);
+                assertPixel(game, 0, .25f, .5f, .75f, 1, "后台提示覆盖了共享画面");
+                assertPixel(target, w-1, 0, 0, 0, 1, "后台窗口未清为黑色");
+                var strip = org.lwjgl.BufferUtils.createByteBuffer(w * 32);
+                glReadPixels(0, h / 2 - 16, w, 32, GL_RED, GL_UNSIGNED_BYTE, strip);
+                int lit = 0;
+                while (strip.hasRemaining()) if ((strip.get() & 255) > 64) lit++;
+                check(lit > 30 && lit < w * 16 && glGetError() == GL_NO_ERROR, "后台窗口缺少居中提示");
+            }
+            System.out.println("PASS 后台黑屏、中英文提示缓存、共享画面与 GL 状态隔离");
+        } finally {
+            glColorMask(true, true, true, true);
+            glDisable(GL_SCISSOR_TEST);
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            glDeleteFramebuffers(game);
+            glDeleteFramebuffers(target);
+            glDeleteTextures(scene);
+            glDeleteTextures(back);
+        }
+    }
+
+    private static void verifyLandingFrame() {
+        check(ZoneFramePresenter.arrivalVignette(1) == 0 && ZoneFramePresenter.arrivalVignette(0) == 1
+            && ZoneFramePresenter.arrivalVignette(.625f) == .375f && ZoneFramePresenter.arrivalVignette(Float.NaN) == 0,
+            "Arrival must follow light at the new eye, with no stale spectator vignette");
+        int w = 3840, h = 2160;
+        int color = ZoneOpaquePass.texture(GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, w, h);
+        int frame = ZoneOpaquePass.framebuffer(color);
+        int back = ZoneOpaquePass.texture(GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, w, h);
+        int target = ZoneOpaquePass.framebuffer(back);
+        try {
+            var landing = new ZoneLandingFrame(frame, color, w, h);
+            check(landing.matches(frame, color, w, h, w, h) && !landing.matches(frame, color, w, h, w, 2001)
+                && !landing.matches(frame, color, w, 2001, w, h) && !landing.matches(frame, back, w, h, w, h)
+                && !landing.matches(target, color, w, h, w, h), "Fullscreen arrival accepted replaced attachments or a resize");
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, frame);
+            clearWorld();
+            glEnable(GL_SCISSOR_TEST);
+            glScissor(w-1, h-1, 1, 1);
+            glClearColor(1, 0, 0, 1);
+            glClear(GL_COLOR_BUFFER_BIT);
+            for (int i = 0; i < 2; i++) {
+                glBindFramebuffer(GL_DRAW_FRAMEBUFFER, target);
+                glDisable(GL_SCISSOR_TEST);
+                glClearColor(0, 0, 0, 1);
+                glClear(GL_COLOR_BUFFER_BIT);
+                glEnable(GL_SCISSOR_TEST);
+                glBindFramebuffer(GL_READ_FRAMEBUFFER, target);
+                glBindFramebuffer(GL_DRAW_FRAMEBUFFER, frame);
+                landing.copyTo(target);
+                check(glGetInteger(GL_READ_FRAMEBUFFER_BINDING) == target && glGetInteger(GL_DRAW_FRAMEBUFFER_BINDING) == frame
+                    && glIsEnabled(GL_SCISSOR_TEST), "Fullscreen handoff broke the native framebuffer or scissor");
+                assertPixel(target, 0, .25f, .5f, .75f, 1, "Fullscreen black back buffer");
+                assertPixel(target, w / 2, .25f, .5f, .75f, 1, "Fullscreen center");
+                check(sample(target, w-1, h-1, GL_RGBA) > .99f, "Fullscreen handoff lost the last pixel");
+            }
+            check(glGetError() == GL_NO_ERROR, "Invalid landing GL state");
+            System.out.println("PASS 4K fullscreen back buffers before and after activation, resize rejection, daylight and cave vignette");
+        } finally {
+            glDisable(GL_SCISSOR_TEST);
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            glDeleteFramebuffers(frame);
+            glDeleteFramebuffers(target);
+            glDeleteTextures(color);
+            glDeleteTextures(back);
+        }
     }
 
     private static void verifyScreenBlending() {

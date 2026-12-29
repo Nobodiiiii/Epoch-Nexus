@@ -8,6 +8,7 @@ import subprocess
 import time
 
 from desktop import PrivateDesktop
+from audio import guard as guard_audio
 
 
 class JobBasicLimits(ctypes.Structure):
@@ -152,9 +153,16 @@ def game_job(launches, env, lifecycle):
         # Stop the job before closing the desktop, even if a later launch fails.
         stack.callback(stop_job)
         desktop.start(members, abort_job)
+        lifecycle["audio"] = {}
+        desktop.start_worker("audio", guard_audio, desktop.stopping, members, lifecycle["audio"])
         lifecycle.update(name=desktop.name, workDesktop=desktop.home_name,
                          trayReady=True, returnReady=True, mouseGuardReady=True)
 
+        # Route only the two isolated JVMs to OpenAL Soft's silent output. This
+        # applies before Minecraft initializes sound, including on device reload.
+        env = {k: v for k, v in env.items() if k.upper() != "ALSOFT_DRIVERS"}
+        env["ALSOFT_DRIVERS"] = "null"
+        lifecycle["openalDrivers"] = env["ALSOFT_DRIVERS"]
         block = '\0'.join(f'{k}={v}' for k, v in sorted(env.items(), key=lambda item: item[0].upper()))
         environment = ctypes.create_unicode_buffer(block + '\0')
         for argv, cwd, log in launches:

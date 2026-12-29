@@ -1,6 +1,8 @@
 package com.nobodiiiii.nexus.runtime;
 
 import com.google.gson.JsonObject;
+import com.nobodiiiii.nexus.zone.ZoneBounds;
+import com.nobodiiiii.nexus.zone.ZoneCells;
 
 import java.io.*;
 import java.net.*;
@@ -84,6 +86,15 @@ public final class LoopbackFrameTest {
                     serverLink.get().signal();
                     await(arrivedAtPeer, "camera", i);
                 }
+                var dense = largeMap();
+                serverState.set(dense);
+                serverLink.get().signal();
+                var loaded = await(arrivedAtPeer, "camera", 121);
+                check(loaded.equals(dense) && ZoneBounds.readGeometry(loaded.getAsJsonObject("boxGeometry")).retained().size() == 393216,
+                    "an intact two-map update and its camera arrive together");
+                serverState.set(AtomicFiles.objectOf("camera",122));
+                serverLink.get().signal();
+                await(arrivedAtPeer,"camera",122);
                 // The source can reverse and publish both camera and GPU completion without a read request.
                 for (int i = 1; i <= 120; i++) {
                     peerState.set(AtomicFiles.objectOf("camera", i, "gpuReady", i - 1));
@@ -152,6 +163,38 @@ public final class LoopbackFrameTest {
             check(calls.get() == 515, "closing and revoking cannot replay mutations or dispatch an old lease");
         }
         System.out.println("PASS 权威区块读取连接复用、断线重试、失效租约和写入隔离");
+    }
+
+    private static JsonObject largeMap() throws IOException {
+        var pins = new ZoneCells.Builder();
+        var origins = new ZoneCells.Builder();
+        for (int x=-512; x<512; x++) for (int y=-64; y<320; y++) {
+            pins.set(ZoneCells.pack(x,y,0),true);
+            pins.set(ZoneCells.pack(x,y,1),true);
+            origins.set(ZoneCells.pack(x,y,0),true);
+        }
+        var shape = ZoneBounds.emptyBox(0,64,0).withCells(pins.build(),origins.build());
+        var data = AtomicFiles.objectOf("camera",121,"boxGeometry",shape.writeGeometry());
+        var bytes = new ByteArrayOutputStream();
+        var out = new DataOutputStream(bytes);
+        FrameControlPacket.write(out,data);
+        check(bytes.size() > 2*ZoneCells.MAX_BINARY_BYTES && bytes.size() < 2*ZoneCells.MAX_BINARY_BYTES+1024,
+            "binary attachments fit the exact section budget");
+        byte[] packet = bytes.toByteArray();
+        reject(() -> FrameControlPacket.read(new DataInputStream(new ByteArrayInputStream(packet,0,packet.length-1))));
+        int header = -java.nio.ByteBuffer.wrap(packet).getInt();
+        java.nio.ByteBuffer.wrap(packet).putInt(4+header,ZoneCells.MAX_BINARY_BYTES+1);
+        reject(() -> FrameControlPacket.read(new DataInputStream(new ByteArrayInputStream(packet))));
+        reject(() -> FrameControlPacket.write(out,AtomicFiles.objectOf("camera","a".repeat(FrameControlPacket.HEADER_BYTES))));
+        bytes.reset();
+        var shared = shape.withCells(shape.cells(),shape.cells());
+        var same = AtomicFiles.objectOf("boxGeometry",shared.writeGeometry());
+        FrameControlPacket.write(out,same);
+        check(bytes.size() < ZoneCells.MAX_BINARY_BYTES+1024
+            && FrameControlPacket.read(new DataInputStream(new ByteArrayInputStream(bytes.toByteArray()))).equals(same),
+            "one map when all cells are retained");
+        System.out.println("PASS 1536 pages, two bounded frame attachments, " + packet.length + " bytes, truncation and overflow checks");
+        return data;
     }
 
     private static JsonObject await(LinkedBlockingQueue<JsonObject> queue, String key, int value) throws InterruptedException {

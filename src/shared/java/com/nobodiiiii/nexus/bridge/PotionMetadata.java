@@ -95,7 +95,7 @@ public final class PotionMetadata {
             if (target == null) effect.put("Id", id);
             else {
                 effect.raw("Id", nativeId(id, target));
-                if ("1.18.2".equals(target) || "1.20.1".equals(target)) effect.put(FORGE_ID, id);
+                if (GameVersion.supports(target, GameVersion.Feature.FORGE_EFFECT_IDS)) effect.put(FORGE_ID, id);
             }
         }
         // Old game logic ties the icon to particles. Keeping a redundant icon would
@@ -120,17 +120,10 @@ public final class PotionMetadata {
     }
 
     private static String nativeId(String name, String target) {
-        int limit;
-        switch (target) {
-            case "1.7.10": limit = 23; break;
-            case "1.12.2": limit = 27; break;
-            case "1.16.5":
-            case "1.18.2": limit = 32; break;
-            case "1.20.1": limit = 33; break;
-            default: throw unsupported("Unknown potion target " + target);
-        }
-        for (int id = 1; id <= limit; id++) {
-            if (name.equals(effectIdentity(id))) return "1.20.1".equals(target) ? Integer.toString(id) : id + "b";
+        var profile = GameVersion.find(target);
+        if (profile == null) throw unsupported("Unknown potion target " + target);
+        for (int id = 1; id <= profile.effectLimit(); id++) {
+            if (name.equals(effectIdentity(id))) return profile.supports(GameVersion.Feature.INTEGER_EFFECT_IDS) ? Integer.toString(id) : id + "b";
         }
         throw unsupported("Unavailable potion effect " + name);
     }
@@ -138,7 +131,7 @@ public final class PotionMetadata {
     private static void validateFields(SnbtFields effect, String target) throws IOException {
         boolean oldest = "1.7.10".equals(target);
         boolean old = oldest || "1.12.2".equals(target);
-        boolean newest = "1.20.1".equals(target);
+        boolean newest = GameVersion.supports(target, GameVersion.Feature.INTEGER_EFFECT_IDS);
         int amplifier = integer(effect, "Amplifier", 0);
         int duration = integer(effect, "Duration", 0);
         if (amplifier < 0 || amplifier > Byte.MAX_VALUE || duration < (newest ? -1 : 0))

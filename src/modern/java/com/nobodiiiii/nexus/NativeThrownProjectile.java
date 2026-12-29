@@ -86,9 +86,9 @@ public final class NativeThrownProjectile {
             throw new IOException("Native throwable changed its owner or collision state");
 
         ItemStack item = projectile.getItem();
-        if (item.getCount() != 1 || !NativeStates.itemEnabled(item, projectile.getCommandSenderWorld()))
+        if (item.getCount() != 1 || !ForgeWorldAdapter.itemEnabled(item, projectile.getCommandSenderWorld()))
             throw new IOException("Native throwable cannot render its item");
-        CompoundTag seen = item.save(new CompoundTag());
+        CompoundTag seen = ModernPlatform.save(item);
         requireRenderStack(seen);
         if (expected.contains("Item")) {
             CompoundTag intended = expected.getCompound("Item");
@@ -96,7 +96,7 @@ public final class NativeThrownProjectile {
                 throw new IOException("Native throwable changed its exact render item");
             // An explicit untagged stock item renders identically to the omitted vanilla default.
             expected.remove("Item");
-        } else if (item.getItem() != defaultItem(projectile) || item.hasTag() || observed.contains("Item"))
+        } else if (item.getItem() != defaultItem(projectile) || ModernPlatform.hasData(item) || observed.contains("Item"))
             throw new IOException("Native throwable changed its implicit default render item");
         if (NativeEnderPearl.stock(projectile)) {
             NativeEnderPearl.restorePortal((ThrownEnderpearl) projectile, state);
@@ -105,7 +105,7 @@ public final class NativeThrownProjectile {
 
     private static void requireRenderStack(CompoundTag item) throws IOException {
         if (!item.contains("id", Tag.TAG_STRING) || ItemTransfer.ID.equals(item.getString("id")) || item.contains("Slot")
-                || !item.contains("Count", Tag.TAG_BYTE) || item.getByte("Count") != 1
+                || ModernPlatform.count(item) != 1
                 || item.contains("tag") && !item.contains("tag", Tag.TAG_COMPOUND))
             throw new IOException("Unavailable or malformed throwable render stack");
     }

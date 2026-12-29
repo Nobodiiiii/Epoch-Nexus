@@ -47,12 +47,33 @@ public final class SnbtFields {
         c.expect(']');c.ws();if(c.at!=text.length())throw new IOException("Trailing list data");return out;
     }
     public static String quote(String value) { return "\"" + value.replace("\\", "\\\\").replace("\"", "\\\"") + "\""; }
+    /** Stable spelling for cross-loader equality. Compound order and string delimiters
+     * are immaterial. List order, array types and the numeric tag type are observable. */
+    public String canonical() throws IOException {
+        var sorted = new TreeMap<String,String>();
+        for (var field : fields.entrySet()) {
+            var c = new Cursor(field.getValue());
+            sorted.put(field.getKey(), c.canonical(1));
+            c.ws();
+            if (c.at != c.text.length()) throw new IOException("Trailing SNBT field");
+        }
+        return compoundText(sorted);
+    }
+
+    private static String compoundText(Map<String,String> sorted) {
+        var out = new StringJoiner(",", "{", "}");
+        sorted.forEach((key, value) -> out.add(quote(key) + ":" + value));
+        return out.toString();
+    }
+
     public String toString() {
         StringBuilder out = new StringBuilder("{");
         for (Map.Entry<String, String> e : fields.entrySet()) { if (out.length()>1) out.append(','); out.append(quote(e.getKey())).append(':').append(e.getValue()); }
         return out.append('}').toString();
     }
     private static final class Cursor {
+        private static final java.util.regex.Pattern NUMBER = java.util.regex.Pattern.compile(
+            "[-+]?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)(?:[eE][-+]?[0-9]+)?[BSFlD]");
         final String text; int at;
         Cursor(String text) throws IOException { if (text == null || text.length()>16*1024*1024) throw new IOException("Invalid SNBT size"); this.text=text; }
         void ws() { while(at<text.length() && Character.isWhitespace(text.charAt(at))) at++; }
@@ -69,6 +90,51 @@ public final class SnbtFields {
             while(at<text.length() && "{}[]:,".indexOf(text.charAt(at))<0 && !Character.isWhitespace(text.charAt(at)))at++;
             if(at==start)throw new IOException("Missing key"); return text.substring(start,at);
         }
+        String canonical(int depth) throws IOException {
+            if (depth > 128) throw new IOException("SNBT nesting too deep");
+            char ch = peek();
+            if (ch == '"' || ch == '\'') return quote(quoted());
+            if (ch == '{') {
+                at++;
+                var sorted = new TreeMap<String,String>();
+                while (peek() != '}') {
+                    String key = key();
+                    expect(':');
+                    if (sorted.put(key, canonical(depth+1)) != null) throw new IOException("Duplicate SNBT key");
+                    if (peek() != ',') break;
+                    at++;
+                }
+                expect('}');
+                return compoundText(sorted);
+            }
+            if (ch == '[') {
+                at++;
+                ws();
+                String prefix = "[";
+                if (at+1 < text.length() && text.charAt(at+1) == ';' && "BIL".indexOf(text.charAt(at)) >= 0) {
+                    prefix += text.charAt(at) + ";";
+                    at += 2;
+                }
+                var values = new StringJoiner(",",prefix,"]");
+                while (peek() != ']') {
+                    values.add(canonical(depth+1));
+                    if (peek() != ',') break;
+                    at++;
+                }
+                expect(']');
+                return values.toString();
+            }
+            int start = at;
+            value(depth);
+            String token = text.substring(start, at);
+            // PortableNbt and the modern SNBT writer use different suffix cases.
+            char last = token.charAt(token.length()-1);
+            if ("BSFlD".indexOf(last) >= 0 && NUMBER.matcher(token).matches()) {
+                token = token.substring(0, token.length()-1) + (last == 'l' ? 'L' : Character.toLowerCase(last));
+            }
+            return token;
+        }
+
         void value(int depth) throws IOException {
             if(depth>128)throw new IOException("SNBT nesting too deep"); char ch=peek();
             if(ch=='\"'||ch=='\'') { quoted(); return; }
